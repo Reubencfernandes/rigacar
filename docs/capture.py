@@ -1,15 +1,13 @@
-"""Renders the images and the animation of the documentation, in docs/images, from a live Blender.
+"""Takes the pictures of the viewport and the interface for the documentation, in docs/images, from a live Blender.
 
 Every picture comes from the add-on itself: the scenes are rigged, driven and baked with Rigacar's operators.
+render.py makes the realistic ones. RIGACAR_CAR names a .blend file with an unrigged car to use.
 Run from the repository root; it needs a window, and event simulation lets it click through the interface:
     blender --factory-startup --enable-event-simulate --window-geometry 0 0 1600 1000 --python docs/capture.py
 """
 import math
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
 import traceback
 
 import bpy
@@ -22,19 +20,9 @@ IMAGES = os.path.join(DOCS, 'images')
 sys.path.insert(0, os.path.join(REPO, 'tests'))
 import e2e  # noqa: E402
 
-# Kenney's sedan is toy-sized: scaled up it is 4.5 m long, like a real saloon, so the physics reads true.
-CAR_SCALE = 1.75
+CAR = os.environ.get('RIGACAR_CAR')
 FPS = 24
 ONLY = {name.strip() for name in os.environ.get('RIGACAR_CAPTURE', '').split(',') if name.strip()}
-
-SURFACES = (
-    ('ASPHALT', 'ASPHALT', (.32, .33, .35, 1)),
-    ('GRAVEL', 'GRAVEL', (.62, .56, .46, 1)),
-    ('MUD', 'MUD', (.36, .25, .16, 1)),
-    ('ICE', 'ICE', (.72, .86, .95, 1)),
-)
-GHOST = (.86, .18, .16, 1)
-
 
 def log(message):
     print('[capture] %s' % message, flush=True)
@@ -141,28 +129,35 @@ def material(name, colour, roughness=.8):
     return mat
 
 
-def import_car(offset=(0, 0, 0)):
-    """Kenney's sedan, renamed for Rigacar, scaled to a real car and moved by offset."""
-    body, wheels = e2e.import_sedan()
-    transform = Matrix.Translation(offset) @ Matrix.Scale(CAR_SCALE, 4)
-    for obj in (body, *wheels):
-        obj.matrix_world = transform @ obj.matrix_world
+def load_parts():
+    """An unrigged car, selected. RIGACAR_CAR names a .blend file holding nothing but one; without it, Kenney's
+    sedan from the tests stands in."""
+    if CAR:
+        with bpy.data.libraries.load(CAR) as (source, target):
+            target.objects = source.objects
+        parts = [o for o in target.objects if o is not None]
+        for obj in parts:
+            link(obj)
+    else:
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=os.path.join(REPO, 'tests', 'fixtures', 'sedan-sports.glb'))
+        parts = [o for o in bpy.data.objects if o not in before]
     bpy.context.view_layer.update()
-    return body, wheels
+    shown = [o for o in parts if o.visible_get()]
+    e2e.select_only(shown, shown[0])
 
 
-def rig_car(body, wheels):
-    e2e.select_only([body, *wheels], body)
+def load_car():
+    """A car, rigged by one press of Rig Car Automatically and 4.5 m long if it was a toy."""
+    load_parts()
     with in_view():
-        bpy.ops.object.armature_car_deformation_rig('INVOKE_DEFAULT')
-        rig = bpy.context.object
-        bpy.ops.pose.car_animation_rig_generate()
-        bpy.ops.object.mode_set(mode='OBJECT')
-    return rig
+        bpy.ops.object.car_auto_setup('EXEC_DEFAULT', resize=not CAR, car_length=4.5)
+    return bpy.context.object
 
 
-def car_parts(body, wheels):
-    return [body, *body.children, *wheels]
+def car_middle(rig):
+    evaluated = rig.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    return evaluated.matrix_world @ evaluated.pose.bones['DEF-Body'].head
 
 
 def add_bend_path(name, origin=(0, 0, 0), lead=12.0, radius=10.0, exit=12.0, bevel=.06):
@@ -208,31 +203,6 @@ def follow_and_bake(rig, path, frames, surface, easing='LINEAR', **bake_options)
                                       **bake_options)
 
 
-def ghost(parts, frame, colour, prefix):
-    """Frozen copies of the car's meshes as they are at a frame, for a trail of the motion."""
-    scene = bpy.context.scene
-    scene.frame_set(frame)
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    copies = []
-    for obj in parts:
-        evaluated = obj.evaluated_get(depsgraph)
-        mesh = bpy.data.meshes.new_from_object(evaluated)
-        copy = link(bpy.data.objects.new('%s.%s.%03d' % (prefix, obj.name, frame), mesh))
-        copy.matrix_world = evaluated.matrix_world.copy()
-        copy.color = colour
-        copies.append(copy)
-    return copies
-
-
-def remove_car(rig, parts):
-    for obj in [rig, *parts]:
-        bpy.data.objects.remove(obj)
-    for block in (bpy.data.meshes, bpy.data.armatures, bpy.data.actions):
-        for item in list(block):
-            if item.users == 0:
-                block.remove(item)
-
-
 def ground(name, size, location, colour, subdivisions=0, displace=0.0, noise_size=4.0):
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=max(subdivisions, 1), y_subdivisions=max(subdivisions, 1),
                                     size=size, location=location)
@@ -252,25 +222,13 @@ def ground(name, size, location, colour, subdivisions=0, displace=0.0, noise_siz
     return obj
 
 
-def label(text, location, size=2.2, colour=(.1, .1, .12, 1)):
-    data = bpy.data.curves.new(text, 'FONT')
-    data.body = text
-    data.size = size
-    data.align_x = 'CENTER'
-    obj = link(bpy.data.objects.new('Label.' + text, data))
-    obj.location = location
-    obj.color = colour
-    return obj
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Scenes
 
 def scene_rig_controls():
     """The rigged sedan at rest, its controls on show, front wheels steered."""
     e2e.reset_scene()
-    body, wheels = import_car()
-    rig = rig_car(body, wheels)
+    rig = load_car()
     floor = ground('Floor', 400, (0, 0, 0), (.8, .8, .82, 1))
     floor.select_set(False)
     rig.show_in_front = True
@@ -279,39 +237,12 @@ def scene_rig_controls():
         bpy.ops.object.mode_set(mode='POSE')
         bpy.ops.pose.select_all(action='DESELECT')
     rig.pose.bones['Steering'].location.x = .35
-    setup_view('TEXTURE')
+    setup_view('MATERIAL' if CAR else 'TEXTURE')
     camera = new_camera((7.5, -7.2, 4.2), (0, -.2, .55), lens=42)
     yield .5
     capture(os.path.join(IMAGES, 'rig-controls.png'), camera, 1600, 900)
     with in_view():
         bpy.ops.object.mode_set(mode='OBJECT')
-
-
-def scene_drift_surfaces():
-    """The same bend at the same speed on four surfaces, seen from above, as a trail of the car."""
-    e2e.reset_scene()
-    spacing = 30.0
-    frames = 0
-    for index, (surface, title, colour) in enumerate(SURFACES):
-        origin = Vector(((index % 2) * spacing, -(index // 2) * spacing, 0))
-        ground('Ground.' + surface, spacing - 1, origin + Vector((11, -13, -.01)), colour).select_set(False)
-        path, length = add_bend_path('Path.' + surface, origin)
-        # 8.5 m/s through a 10 m bend asks for 0.74 g of grip: asphalt holds it, looser ground lets go.
-        frames = int(round(length / 8.5 * FPS))
-        body, wheels = import_car(origin)
-        rig = rig_car(body, wheels)
-        follow_and_bake(rig, path, frames, surface)
-        parts = car_parts(body, wheels)
-        for frame in range(12, frames - 6, 11):
-            ghost(parts, frame, GHOST, surface)
-        remove_car(rig, parts)
-        label(title, origin + Vector((16, -3.5, .05)), colour=(1, 1, 1, 1) if surface in ('MUD', 'ASPHALT') else (.1, .1, .12, 1))
-        log('baked %s over %d frames' % (surface, frames))
-        yield .1
-    setup_view('OBJECT', overlays=False)
-    camera = new_camera((26, -28, 80), (26, -28, 0), ortho_scale=61)
-    yield .3
-    capture(os.path.join(IMAGES, 'drift-surfaces.png'), camera, 1400, 1400)
 
 
 def build_mud_bend():
@@ -324,49 +255,12 @@ def build_mud_bend():
     path.hide_set(True)
     frames = int(round(length / 9.0 * FPS))
     bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, frames
-    body, wheels = import_car()
-    rig = rig_car(body, wheels)
+    rig = load_car()
     bpy.context.view_layer.objects.active = rig
     with in_view():
         bpy.ops.object.car_rig_set_ground('EXEC_DEFAULT', ground=terrain.name, travel=.35)
-    follow_and_bake(rig, path, frames, 'MUD', easing='EASE')
-    return rig, body, wheels, terrain, frames
-
-
-def scene_mud_animation(rig, body, frames):
-    """An animated GIF of the car sliding through the muddy bend, from a camera that turns with it."""
-    rig.show_in_front = False
-    rig.hide_set(True)
-    setup_view('TEXTURE', overlays=False)
-    scene = bpy.context.scene
-    eye = Vector((11, -12, 11))
-    camera = new_camera(eye, body.matrix_world.translation, lens=30)
-    keep = os.environ.get('RIGACAR_FRAMES')
-    folder = keep or tempfile.mkdtemp(prefix='rigacar-gif-')
-    os.makedirs(folder, exist_ok=True)
-    for frame in range(1, frames + 1):
-        scene.frame_set(frame)
-        look_at(camera, eye, body.matrix_world.translation + Vector((0, 0, .4)))
-        bpy.context.view_layer.update()
-        capture(os.path.join(folder, 'frame_%04d.png' % frame), camera, 800, 450)
-        if frame % 20 == 0:
-            yield .01
-    ffmpeg = shutil.which('ffmpeg')
-    if ffmpeg:
-        make_gif(ffmpeg, folder, os.path.join(IMAGES, 'mud-drift.gif'))
-    else:
-        log('ffmpeg not found: skipped the GIF')
-    if not keep:
-        shutil.rmtree(folder, ignore_errors=True)
-    rig.hide_set(False)
-
-
-def make_gif(ffmpeg, folder, path, fps=12, width=640):
-    graph = ('fps=%d,scale=%d:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];'
-             '[b][p]paletteuse=dither=none:diff_mode=rectangle' % (fps, width))
-    subprocess.run([ffmpeg, '-y', '-loglevel', 'error', '-framerate', str(FPS), '-i',
-                    os.path.join(folder, 'frame_%04d.png'), '-vf', graph, '-loop', '0', path], check=True)
-    log('saved docs/images/%s (%.1f MB)' % (os.path.basename(path), os.path.getsize(path) / 1e6))
+    follow_and_bake(rig, path, frames, 'MUD', easing='EASE', tyre_marks=True, smoke=True)
+    return rig, frames
 
 
 def sculpted_ground(name, size, colour, features, subdivisions=160, noise=.04):
@@ -392,12 +286,11 @@ def sculpted_ground(name, size, colour, features, subdivisions=160, noise=.04):
 def scene_terrain():
     """The car parked over a mound and a dip: each wheel at its own height, the body tilted between them."""
     e2e.reset_scene()
-    body, wheels = import_car()
-    # The scaled sedan's wheels touch the ground at x = +/-0.53, y = +/-1.16: a mound under the right front wheel,
-    # a dip under the right rear one, seen from the right side.
+    rig = load_car()
+    # A mound under the right front wheel and a dip under the right rear one, seen from the right side.
+    front, rear = (rig.matrix_world @ rig.data.bones['DEF-Wheel.%s.R' % end].head_local for end in ('Ft', 'Bk'))
     terrain = sculpted_ground('Terrain', 40, (.66, .58, .46, 1),
-                              features=((-.53, -1.16, .34, .7), (-.53, 1.16, -.24, .75)))
-    rig = rig_car(body, wheels)
+                              features=((front.x, front.y, .15, .9), (rear.x, rear.y, -.1, .9)))
     bpy.context.view_layer.objects.active = rig
     with in_view():
         bpy.ops.object.car_rig_set_ground('EXEC_DEFAULT', ground=terrain.name, travel=.4)
@@ -405,7 +298,7 @@ def scene_terrain():
     with in_view():
         bpy.ops.object.mode_set(mode='POSE')
         bpy.ops.pose.select_all(action='DESELECT')
-    setup_view('TEXTURE')
+    setup_view('MATERIAL' if CAR else 'TEXTURE')
     camera = new_camera((-9.5, -1.6, 1.0), (0, -.15, .75), lens=42)
     yield .4
     capture(os.path.join(IMAGES, 'terrain.png'), camera, 1600, 900)
@@ -449,7 +342,7 @@ def open_sidebar_tab(window, sidebar, category):
     log('sidebar tab: %s' % sidebar.active_panel_category)
 
 
-def frame_car(space, region, body, offset_pixels, distance=10.0):
+def frame_car(space, region, rig, offset_pixels, distance=10.0):
     """Looks at the car from three quarters above, with the car offset_pixels to the right of the centre."""
     view = space.region_3d
     view.view_perspective = 'PERSP'
@@ -459,24 +352,24 @@ def frame_car(space, region, body, offset_pixels, distance=10.0):
     # The viewport's lens is 50 mm on a 72 mm sensor.
     metres_per_pixel = distance * 72 / 50 / region.width
     right = view.view_rotation @ Vector((1, 0, 0))
-    view.view_location = body.matrix_world.translation - right * (offset_pixels * metres_per_pixel)
+    view.view_location = car_middle(rig) - right * (offset_pixels * metres_per_pixel)
 
 
-def scene_interface(rig, body, frames):
+def scene_interface(rig, frames):
     """The Rigacar tab of the sidebar, and the physics bake dialog."""
     window, area, region = main_view()
     space = area.spaces.active
     scene = bpy.context.scene
     scene.frame_set(int(frames * .6))
     rig.show_in_front = True
-    setup_view('TEXTURE')
+    setup_view('MATERIAL' if CAR else 'TEXTURE')
     space.show_region_header = True
     space.show_region_ui = True
     bpy.context.view_layer.objects.active = rig
     with in_view():
         bpy.ops.object.mode_set(mode='POSE')
         bpy.ops.pose.select_all(action='DESELECT')
-    frame_car(space, region, body, 120)
+    frame_car(space, region, rig, 120)
     yield .5
     sidebar = next(r for r in area.regions if r.type == 'UI')
     yield from open_sidebar_tab(window, sidebar, 'Rigacar')
@@ -486,11 +379,11 @@ def scene_interface(rig, body, frames):
     path = os.path.join(IMAGES, 'ui-sidebar.png')
     with bpy.context.temp_override(window=window, area=area):
         bpy.ops.screen.screenshot_area(filepath=path)
-    crop(path, area.width - 880, area.width, 0, 620)
+    crop(path, area.width - 1100, area.width, 0, 860)
     log('saved docs/images/ui-sidebar.png')
 
     # The bake dialog opens under the mouse: beside the car, clear of the sidebar.
-    frame_car(space, region, body, -340, distance=12.5)
+    frame_car(space, region, rig, -340, distance=12.5)
     mouse_x, mouse_y = region.x + int(region.width * .52), region.y + int(region.height * .6)
     window.event_simulate('MOUSEMOVE', 'NOTHING', x=mouse_x, y=mouse_y)
     yield .4
@@ -508,6 +401,35 @@ def scene_interface(rig, body, frames):
         bpy.ops.object.mode_set(mode='OBJECT')
 
 
+def scene_setup():
+    """The Rigacar tab before there is a rig: a selected car and one button."""
+    e2e.reset_scene()
+    window, area, region = main_view()
+    space = area.spaces.active
+    load_parts()
+    setup_view('MATERIAL' if CAR else 'TEXTURE', floor=True)
+    space.show_region_ui = True
+    view = space.region_3d
+    view.view_perspective = 'PERSP'
+    view.view_rotation = (Matrix.Rotation(math.radians(-128 if CAR else 38), 4, 'Z') @
+                          Matrix.Rotation(math.radians(66), 4, 'X')).to_quaternion()
+    view.view_distance = 9.5 if CAR else 4.5
+    right = view.view_rotation @ Vector((1, 0, 0))
+    up = view.view_rotation @ Vector((0, 1, 0))
+    # The picture is cut to its upper part, with the panel on its right.
+    view.view_location = Vector((0, 0, .5)) + (right * .1 - up * 1.35) * (1 if CAR else .5)
+    yield .5
+    sidebar = next(r for r in area.regions if r.type == 'UI')
+    yield from open_sidebar_tab(window, sidebar, 'Rigacar')
+    window.event_simulate('MOUSEMOVE', 'NOTHING', x=region.x + 80, y=region.y + 80)
+    yield .6
+    path = os.path.join(IMAGES, 'ui-setup.png')
+    with bpy.context.temp_override(window=window, area=area):
+        bpy.ops.screen.screenshot_area(filepath=path)
+    crop(path, area.width - 1100, area.width, 0, 560)
+    log('saved docs/images/ui-setup.png')
+
+
 def scene_curves():
     """Launch, corner and brake on flat, loose ground, read in the Graph Editor: pitch, roll and drift."""
     e2e.reset_scene()
@@ -516,8 +438,7 @@ def scene_curves():
     frames = 200
     scene.frame_start, scene.frame_end = 1, frames
     path, _ = add_bend_path('Path', lead=15, radius=25, exit=15, bevel=0)
-    body, wheels = import_car()
-    rig = rig_car(body, wheels)
+    rig = load_car()
     follow_and_bake(rig, path, frames, 'CUSTOM', easing='EASE', grip=.5, roughness=0, sink=0)
     scene.frame_set(1)
 
@@ -570,21 +491,18 @@ def steps():
     def wanted(name):
         return not ONLY or name in ONLY
 
+    if wanted('setup'):
+        yield from scene_setup()
     if wanted('controls'):
         yield from scene_rig_controls()
     if wanted('terrain'):
         yield from scene_terrain()
-    if wanted('drift'):
-        yield from scene_drift_surfaces()
     if wanted('curves'):
         yield from scene_curves()
-    if wanted('interface') or wanted('gif'):
-        rig, body, wheels, terrain, frames = build_mud_bend()
+    if wanted('interface'):
+        rig, frames = build_mud_bend()
         yield .2
-        if wanted('interface'):
-            yield from scene_interface(rig, body, frames)
-        if wanted('gif'):
-            yield from scene_mud_animation(rig, body, frames)
+        yield from scene_interface(rig, frames)
 
 
 def run():
