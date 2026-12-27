@@ -45,7 +45,8 @@ Y = mathutils.Vector((0, 1, 0))
 LAMPS = {
     # role: (property, colour, strength)
     'HEADLIGHT': ('Lights.head', (1.0, .95, .85), 25.0),
-    'BRAKE_LIGHT': ('Lights.brake', (1.0, .006, .002), 3.0),
+    # Brighter than this, Blender's film look turns red lamps pink.
+    'BRAKE_LIGHT': ('Lights.brake', (1.0, .004, .001), 1.0),
     'REVERSE_LIGHT': ('Lights.reverse', (1.0, .97, .92), 10.0),
 }
 

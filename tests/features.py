@@ -265,7 +265,7 @@ def test_driving():
     scene.frame_set(stopping)
     lit = glow(tail)
     scene.frame_set(peak - 8)
-    check(lit > 2 and glow(tail) == 0, 'driving: tail lamps glow with the brakes: %s' % lit)
+    check(.8 <= lit <= 1.2 and glow(tail) == 0, 'driving: tail lamps glow with the brakes: %s' % lit)
     beam = next(o for o in bpy.data.objects if o.type == 'LIGHT' and o.parent == rig)
     check(beam.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.energy == 0, 'driving: beams off by default')
     set_slider(rig, 'Lights.head', 1.0)

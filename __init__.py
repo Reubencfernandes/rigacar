@@ -366,8 +366,8 @@ classes = (
 
 def register():
     if bpy.app.version < (4, 0, 0):
-        raise RuntimeError('Rigacar needs Blender 4.0 or newer. This is Blender %s, which has no bone collections, '
-                           'and the rig is built on them.' % bpy.app.version_string)
+        raise RuntimeError('Rigacar needs Blender 4.0 or newer, and this is Blender %s. '
+                           'Please upgrade Blender: it is free, at blender.org/download.' % bpy.app.version_string)
     bpy.types.VIEW3D_MT_armature_add.append(menu_entries)
     for c in classes:
         bpy.utils.register_class(c)
