@@ -710,6 +710,14 @@ def test_set_ground_follows_terrain():
     nose = world_direction(body, FORWARD).z
     check(nose > .03, f'the car follows a slope: nose {nose:.3f}')
 
+    # Ground higher than the wheels' middle: the sensors find it above them.
+    ground.rotation_euler.x = 0
+    for height in (.6, 2.0, -.6):
+        ground.location.z = height
+        refresh(rig)
+        lifted = body.matrix_world.translation.z - resting
+        check(abs(lifted - height) < 3e-3, f'the car rides on ground {height} m from its path: {lifted:.3f}')
+
     result = bpy.ops.object.car_rig_set_ground('EXEC_DEFAULT', ground='')
     check(result == {'FINISHED'} and all(c.target is None for c in projections), 'clearing the ground')
     refresh(rig)
@@ -772,6 +780,18 @@ def keyed_straight_run(rig, distance=20.0, frames=48):
     scene.frame_start, scene.frame_end = 1, frames
 
 
+def remove_key(rig, frame):
+    for i in range(3):
+        fcurve = next(fc for fc in root_curves(rig) if fc.array_index == i)
+        for point in [p for p in fcurve.keyframe_points if abs(p.co[0] - frame) < .5]:
+            fcurve.keyframe_points.remove(point)
+        fcurve.update()
+
+
+def root_curves(rig):
+    return [fc for fc in bake_fcurves(rig) if fc.data_path == 'pose.bones["Root"].location']
+
+
 def test_physics_bake_pitches_and_slips():
     reset_scene()
     body, _, wheels, brake = build_car()
@@ -788,8 +808,18 @@ def test_physics_bake_pitches_and_slips():
     scene.frame_set(48)
     asphalt_rotation = abs(rig.get('Wheel.rotation.Bk.L', 0))
     expected = 20 / .35
-    check(abs(asphalt_rotation - expected) / expected < .03,
-          f'on asphalt the wheels roll without slip: {asphalt_rotation:.1f} rad of {expected:.1f}')
+    check(asphalt_rotation > expected * 1.1, f'no tyre holds a 3 g launch, asphalt or not: {asphalt_rotation:.1f} rad '
+                                             f'of {expected:.1f}')
+    # The same distance in three times the time asks for a third of a g.
+    keyed_straight_run(rig, frames=144)
+    remove_key(rig, 48)
+    physics_bake(surface='ASPHALT', bake_drift=False, frame_end=144)
+    scene.frame_set(144)
+    calm_rotation = abs(rig.get('Wheel.rotation.Bk.L', 0))
+    check(abs(calm_rotation - expected) / expected < .03,
+          f'on asphalt the wheels of a calm drive roll with hardly any slip: {calm_rotation:.1f} rad of {expected:.1f}')
+    keyed_straight_run(rig)
+    remove_key(rig, 144)
     check(rig.get('Body.heave', 0) == 0 or abs(rig.get('Body.heave', 0)) < 1e-3, 'smooth asphalt keeps the ride height')
 
     physics_bake(surface='MUD', bake_drift=False, drive='RWD')

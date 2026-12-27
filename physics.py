@@ -30,7 +30,8 @@ adds the secondary motion a real car would show along that path:
 * the body is a sprung mass that lags, overshoots and settles (spring-damper),
 * it squats under acceleration, dives under braking and rolls in corners,
 * the rear slides out when cornering asks for more grip than the surface has,
-* driven wheels spin on loose ground and lock when braking on slippery ground,
+* wheels slip a little within the tyres' grip, and spin or lock once asked for more,
+* braking or accelerating in a corner leaves less grip for cornering,
 * rough ground shakes the wheels and, filtered by the springs, the body.
 """
 
@@ -157,19 +158,26 @@ def road_height(x, y, roughness, bump_size, seed=0):
 
 
 def drift_angles(lateral_acceleration, forward_speed, dt, grip, strength=1.0, max_angle=math.radians(40),
-                 onset=.8, frequency=1.0, damping=.7):
+                 onset=.8, frequency=1.0, damping=.7, longitudinal_acceleration=None):
     """Drift (yaw of the body away from its path, counter-clockwise seen from above) for every frame.
 
     Tyres hold a lateral acceleration up to grip * g. Past onset * grip * g the rear
     starts to slide outward, more so the further the corner asks beyond grip. A
     spring-damper eases the car into the slide and lets it swing back out of it.
     lateral_acceleration is measured along the car's right: negative in a left turn.
+
+    A tyre has one grip to share between cornering and braking or accelerating (the friction
+    circle), so longitudinal_acceleration, when given, makes a corner slide sooner. It never
+    starts a slide on its own: a car stopping in a straight line stays straight.
     """
     limit = max(grip, 1e-3) * GRAVITY
     threshold = limit * onset
     targets = []
-    for acceleration, speed in zip(lateral_acceleration, forward_speed):
-        excess = abs(acceleration) - threshold
+    if longitudinal_acceleration is None:
+        longitudinal_acceleration = [0.0] * len(lateral_acceleration)
+    for acceleration, speed, longitudinal in zip(lateral_acceleration, forward_speed, longitudinal_acceleration):
+        shared = min(abs(longitudinal) / limit, .9)
+        excess = abs(acceleration) - threshold * math.sqrt(1 - shared * shared)
         # No slide when parking or reversing; full slide from a brisk 3 m/s on.
         speed_factor = clamp((speed - 1.0) / 2.0, 0.0, 1.0)
         if excess <= 0 or speed_factor <= 0:
@@ -183,12 +191,23 @@ def drift_angles(lateral_acceleration, forward_speed, dt, grip, strength=1.0, ma
 
 
 class WheelSlip(object):
-    """How a wheel's spin departs from pure rolling on a given surface."""
+    """How a wheel's spin departs from pure rolling, from how much of the tyre's grip is used.
 
-    # Seconds of acceleration turned into wheelspin speed on fully loose ground.
-    SPIN_TIME = .6
+    A tyre needs a little slip to push at all: about 3% at half its grip and 10% at its limit.
+    Asked for more than its grip, a driven wheel spins up and a braked wheel locks. What counts is
+    the share of the grip in use, so a gentle start on ice grips and a brutal one on asphalt spins.
+    """
+
+    # Slip ratio at which a tyre grips best.
+    PEAK_SLIP = .1
+    # Wheelspin gained each second, in m/s, for each m/s² asked beyond the grip.
+    SPIN_GAIN = 3.0
+    # Fastest wheelspin, in m/s: what an engine reaches on the rev limiter in a low gear.
+    MAX_SPIN = 14.0
     # Time constant of the tyre's slip, smoothing flicker from noisy keyframes.
     RESPONSE = .12
+    # Share of the car's weight on the driven wheels.
+    LOAD_SHARE = {'AWD': 1.0, 'RWD': .58, 'FWD': .55}
 
     def __init__(self, grip=1.0, drive='RWD', wheelspin=1.0, brake_lock=1.0, drift_spin=1.0):
         self.grip = grip
@@ -197,26 +216,27 @@ class WheelSlip(object):
         self.brake_lock = brake_lock
         self.drift_spin = drift_spin
 
-    @property
-    def looseness(self):
-        return clamp(1.0 - self.grip, 0.0, 1.0)
-
     def is_driven(self, position):
         """position is 'Ft' or 'Bk'."""
         return self.drive == 'AWD' or (self.drive == 'FWD') == (position == 'Ft')
 
+    @classmethod
+    def slip_ratio(cls, usage):
+        """Slip of a tyre using this share of its grip, 0 to 1: the rising side of a tyre curve."""
+        return cls.PEAK_SLIP * (1.0 - math.sqrt(1.0 - clamp(usage, 0.0, 1.0)))
+
     def surface_speeds(self, ground_speeds, lateral_speeds, dt, driven):
         """Speed of the tyre's surface, in m/s, from the wheel's ground speed along its heading.
 
-        A rolling wheel's surface moves at its ground speed. A driven wheel spins faster
-        when the car accelerates on loose ground or slides sideways under power; any
-        wheel turns slower, down to locking, when braking on slippery ground.
+        A rolling wheel's surface moves at its ground speed. A driven wheel turns faster when the
+        car accelerates, more so past its grip or while it slides sideways under power; any wheel
+        turns slower when braking, down to locking.
         """
         accelerations = smooth(derivative(ground_speeds, dt), 2)
         limit = max(self.grip, 1e-3) * GRAVITY
+        drive_limit = limit * self.LOAD_SHARE.get(self.drive, 1.0)
         alpha = 1.0 - math.exp(-dt / self.RESPONSE)
-        slip = 0.0
-        lock = 0.0
+        ratio = spin = slide = lock = 0.0
         result = []
         for speed, lateral, acceleration in zip(ground_speeds, lateral_speeds, accelerations):
             if abs(speed) > .05:
@@ -226,18 +246,135 @@ class WheelSlip(object):
             else:
                 direction = 1.0
             forward_acceleration = acceleration * direction
-            target_slip = 0.0
-            target_lock = 0.0
-            if driven and forward_acceleration > 0:
-                target_slip += self.wheelspin * self.looseness * forward_acceleration * self.SPIN_TIME
-            if driven and abs(speed) > .5:
-                target_slip += self.drift_spin * abs(lateral)
-            if forward_acceleration < 0:
-                target_lock = clamp(self.brake_lock * self.looseness * -forward_acceleration / limit, 0.0, 1.0)
-            slip += (target_slip - slip) * alpha
+            target_ratio = target_lock = 0.0
+            excess = 0.0
+            if forward_acceleration > 0 and driven:
+                target_ratio = self.wheelspin * self.slip_ratio(forward_acceleration / drive_limit)
+                excess = self.wheelspin * max(0.0, forward_acceleration - drive_limit)
+            elif forward_acceleration < 0:
+                usage = -forward_acceleration / limit
+                target_ratio = -min(self.brake_lock, 1.0) * self.slip_ratio(usage)
+                # Past its best slip a braked tyre grips less and less: it locks at once rather than by degrees.
+                target_lock = clamp(self.brake_lock * (usage - .92) / .08, 0.0, 1.0)
+            ratio += (target_ratio - ratio) * alpha
             lock += (target_lock - lock) * alpha
-            result.append(direction * (abs(speed) * (1.0 - lock) + slip))
+            if excess > 0:
+                spin = min(spin + excess * self.SPIN_GAIN * dt, self.MAX_SPIN)
+            else:
+                spin -= spin * alpha
+            target_slide = self.drift_spin * abs(lateral) if driven and abs(speed) > .5 else 0.0
+            slide += (target_slide - slide) * alpha
+            result.append(direction * (abs(speed) * (1.0 + ratio) * (1.0 - lock) + spin + slide))
         return result
+
+
+def slip_speed(ground_speed, lateral_speed, surface_speed):
+    """How fast, in m/s, the tyre's surface scrubs over the ground."""
+    return math.hypot(surface_speed - ground_speed, lateral_speed)
+
+
+def slip_intensity(speed, start, full):
+    """0 below the slip speed where a tyre starts to mark or smoke, 1 from the speed where it does fully."""
+    t = clamp((speed - start) / max(full - start, 1e-6), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def speed_profile(curvatures, spacing, top_speed, acceleration, braking, cornering, start_speed=None, end_speed=None,
+                  cyclic=False):
+    """Fastest speed at evenly spaced points of a path, in m/s, that never asks more than the given limits.
+
+    curvatures are in 1/m and spacing in metres. acceleration, braking and cornering are in m/s².
+    start_speed and end_speed fix the speed at the ends; None leaves them to the limits.
+    """
+    speeds = [min(top_speed, math.sqrt(cornering / abs(k))) if abs(k) > 1e-9 else top_speed for k in curvatures]
+    if not speeds:
+        return []
+    if start_speed is not None:
+        speeds[0] = min(speeds[0], start_speed)
+    if end_speed is not None:
+        speeds[-1] = min(speeds[-1], end_speed)
+    # A closed path is driven round and round: the second lap settles the join.
+    for _ in range(2 if cyclic else 1):
+        if cyclic:
+            speeds[0] = speeds[-1] = min(speeds[0], speeds[-1])
+        for i in range(1, len(speeds)):
+            speeds[i] = min(speeds[i], math.sqrt(speeds[i - 1] ** 2 + 2 * acceleration * spacing))
+        for i in range(len(speeds) - 2, -1, -1):
+            speeds[i] = min(speeds[i], math.sqrt(speeds[i + 1] ** 2 + 2 * braking * spacing))
+    return speeds
+
+
+def distances_over_time(speeds, spacing, dt):
+    """Distance travelled at each frame of a speed profile, from 0 to the path's length."""
+    times = [0.0]
+    for a, b in zip(speeds, speeds[1:]):
+        # Exact for constant acceleration between two points, standing starts included.
+        times.append(times[-1] + 2 * spacing / max(a + b, 1e-3))
+    total = times[-1]
+    count = max(1, int(math.ceil(total / dt - 1e-9)))
+    result, i = [], 0
+    for frame in range(count + 1):
+        t = min(frame * dt, total)
+        while i < len(times) - 2 and times[i + 1] < t:
+            i += 1
+        span = times[i + 1] - times[i]
+        u = t - times[i]
+        a = (speeds[i + 1] - speeds[i]) / span if span > 0 else 0.0
+        result.append(i * spacing + clamp(speeds[i] * u + a * u * u / 2, 0.0, spacing))
+    result[-1] = (len(speeds) - 1) * spacing
+    return result
+
+
+def pedals(speeds, accelerations, full_throttle=6.0, full_brake=9.0):
+    """(throttle, brake) from 0 to 1 at each frame: what the driver's feet do to hold this motion.
+
+    speeds are signed along the car's heading. The throttle also works against drag, so cruising
+    needs a little; slight slowing down is the engine's braking, not the brake's.
+    """
+    throttle, brake = [], []
+    for speed, acceleration in zip(speeds, accelerations):
+        direction = -1.0 if speed < -.05 else 1.0
+        push = acceleration * direction
+        drag = (.12 + .0004 * speed * speed) if abs(speed) > .2 else 0.0
+        engine_braking = .8 if abs(speed) > .2 else 0.0
+        throttle.append(clamp((push + drag) / full_throttle, 0.0, 1.0) if push > -drag else 0.0)
+        brake.append(clamp((-push - engine_braking) / full_brake, 0.0, 1.0))
+    return throttle, brake
+
+
+def brake_lights(brake, speeds, dt, hold=.15, stopped=True):
+    """0 or 1 at each frame. A light stays on for a moment, so it never flickers, and while standing still."""
+    result, left = [], 0.0
+    for pressed, speed in zip(brake, speeds):
+        if pressed > .02 or (stopped and abs(speed) < .1):
+            left = hold
+            result.append(1.0)
+        else:
+            left -= dt
+            result.append(1.0 if left > 0 else 0.0)
+    return result
+
+
+# Speed reached at the red line in each gear, as a share of the top speed.
+GEARS = (.17, .28, .41, .56, .75, 1.0)
+
+
+def engine_revs(speeds, throttle, top_speed, dt, idle=.12, change=.25):
+    """Rev counter from 0 to 1 (the red line) at each frame, through a six-speed gearbox."""
+    result, gear, revs = [], 0, idle
+    alpha = 1.0 - math.exp(-dt * 3 / change)
+    for speed, pressed in zip(speeds, throttle):
+        share = abs(speed) / max(top_speed, .1)
+        # Changes up later on full throttle; changes down with a margin, so it does not hunt between two gears.
+        up = .55 + .4 * pressed
+        while gear < len(GEARS) - 1 and share > GEARS[gear] * up:
+            gear += 1
+        while gear > 0 and share < GEARS[gear - 1] * up * .8:
+            gear -= 1
+        target = clamp(share / GEARS[gear], idle, 1.0)
+        revs += (target - revs) * alpha
+        result.append(revs)
+    return result
 
 
 def reduce_keys(points, tolerance):

@@ -22,7 +22,7 @@
 bl_info = {
     "name": "Rigacar (Generates Car Rig)",
     "author": "David Gayerie, Webber Takken, Reuben Fernandes",
-    "version": (9, 0, 0),
+    "version": (9, 1, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Add > Armature",
     "description": "Adds a deformation rig for vehicles, generates the animation rig and bakes wheels, steering, "
@@ -35,7 +35,8 @@ bl_info = {
 if "bpy" in locals():
     import importlib
 
-    for module_name in ("physics", "bake_operators", "car_rig", "widgets", "physics_operators"):
+    for module_name in ("physics", "detection", "bake_operators", "car_rig", "widgets", "effects", "equipment",
+                        "setup_operators", "physics_operators"):
         if module_name in locals():
             importlib.reload(locals()[module_name])
 else:
@@ -43,6 +44,9 @@ else:
     from . import physics
     from . import bake_operators
     from . import car_rig
+    from . import effects
+    from . import equipment
+    from . import setup_operators
     from . import physics_operators
 
 # Kept here for scripts that imported it from the package before it moved to car_rig.
@@ -109,7 +113,11 @@ class RIGACAR_PT_mixin:
                     layout.prop(ground_projection_constraint, 'shrinkwrap_type')
                     if ground_projection_constraint.shrinkwrap_type == 'PROJECT':
                         layout.prop(ground_projection_constraint, 'project_limit')
-                    layout.prop(ground_projection_constraint, 'influence')
+                    slider = car_rig.ground_influence_property(ground_sensor)
+                    if slider in context.object.keys():
+                        layout.prop(context.object, '["%s"]' % slider, text='Influence')
+                    else:
+                        layout.prop(ground_projection_constraint, 'influence')
             ground_projection_limit_constraint = ground_sensor.constraints.get('Ground projection limitation')
             if ground_projection_limit_constraint is not None:
                 layout.prop(ground_projection_limit_constraint, 'min_z', text='Min local Z')
@@ -228,6 +236,115 @@ class RIGACAR_PT_groundSensorsView(bpy.types.Panel, RIGACAR_PT_mixin):
         self.display_ground_sensors_section(context)
 
 
+class RIGACAR_PT_setupView(bpy.types.Panel):
+    """Always there, unlike the others: this is where a car without a rig starts."""
+    bl_category = "Rigacar"
+    bl_label = "Set Up a Car"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode in {'OBJECT', 'EDIT_MESH'} and not RIGACAR_PT_mixin.is_car_rig(context)
+
+    def draw(self, context):
+        layout = self.layout
+        if context.mode == 'OBJECT':
+            col = layout.column(align=True)
+            col.scale_y = 1.4
+            col.operator(setup_operators.OBJECT_OT_carAutoSetup.bl_idname, text='Rig Car Automatically', icon='AUTO')
+            if not context.selected_objects:
+                layout.label(text='Select all the parts of a car', icon='INFO')
+        layout.operator_menu_enum(setup_operators.OBJECT_OT_carMarkPart.bl_idname, 'role',
+                                  text='Mark Selected Faces As' if context.mode == 'EDIT_MESH' else 'Mark Part As',
+                                  icon='BOOKMARKS')
+        obj = getattr(context, 'object', None)
+        role = obj.get(setup_operators.ROLE_KEY) if obj is not None else None
+        if role:
+            label = next((item[1] for item in setup_operators.ROLE_ITEMS if item[0] == role), role)
+            layout.label(text='%s: %s' % (obj.name, label), icon='CHECKMARK')
+
+
+class RIGACAR_PT_partsView(bpy.types.Panel, RIGACAR_PT_mixin):
+    bl_category = "Rigacar"
+    bl_label = "Doors, Lights and Dashboard"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+
+    @classmethod
+    def poll(cls, context):
+        return RIGACAR_PT_mixin.is_car_rig_generated(context)
+
+    def draw(self, context):
+        layout = self.prepare_layout()
+        rig = context.object
+        names = set(rig.keys())
+
+        def sliders(title, icon, entries):
+            shown = [(name, text) for name, text in entries if name in names]
+            if shown:
+                layout.label(text=title, icon=icon)
+                col = layout.column(align=True)
+                for name, text in shown:
+                    col.prop(rig, '["%s"]' % name, text=text)
+
+        layout.operator(equipment.OBJECT_OT_carSetUpParts.bl_idname, text='Set Up Doors, Lights and Dashboard',
+                        icon='MODIFIER')
+        sides = {'L': 'Left', 'R': 'Right'}
+        doors = sorted((n for n in names if n.startswith('Door.')), key=lambda n: (n.split('.')[1] != 'Ft', n))
+        sliders('Doors', 'HOME', [(n, '%s %s' % ('Front' if '.Ft.' in n else 'Back', sides[n[-1]])) for n in doors] +
+                [('Boot', 'Boot'), ('Bonnet', 'Bonnet')])
+        if 'Lights.power' in names:
+            sliders('Lights', 'LIGHT', [('Lights.head', 'Headlights'), ('Lights.tail', 'Rear Lights'),
+                                        ('Lights.brake', 'Brake Lights'),
+                                        ('Lights.reverse', 'Reversing'),
+                                        ('Lights.power', 'Brightness')])
+        sliders('Dashboard', 'DRIVER', [('Car.speed', 'Speed'), ('Car.revs', 'Revs'), ('Car.throttle', 'Accelerator'),
+                                        ('Car.brake', 'Brake'), ('Steering.ratio', 'Steering Ratio'),
+                                        ('Gauge.speed_max', 'Dial Ends At'), ('Gauge.speed_zero', 'Speed Zero'),
+                                        ('Gauge.speed_sweep', 'Speed Sweep'), ('Gauge.revs_zero', 'Rev Zero'),
+                                        ('Gauge.revs_sweep', 'Rev Sweep')])
+
+
+class RIGACAR_PT_effectsView(bpy.types.Panel, RIGACAR_PT_mixin):
+    bl_category = "Rigacar"
+    bl_label = "Effects"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+
+    @classmethod
+    def poll(cls, context):
+        return RIGACAR_PT_mixin.is_car_rig_generated(context)
+
+    def draw(self, context):
+        layout = self.prepare_layout()
+        settings = context.object.rigacar
+
+        layout.prop(settings, 'marks_on')
+        if settings.marks_on:
+            col = layout.column(align=True)
+            for name in ('marks_wheels', 'marks_style', 'marks_start', 'marks_width', 'marks_opacity', 'marks_softness',
+                         'marks_tread', 'marks_fade', 'marks_auto_colour'):
+                col.prop(settings, name)
+            row = col.row()
+            row.enabled = not settings.marks_auto_colour
+            row.prop(settings, 'marks_colour')
+        layout.separator()
+        layout.prop(settings, 'smoke_on')
+        if settings.smoke_on:
+            col = layout.column(align=True)
+            for name in ('smoke_kind', 'smoke_start', 'smoke_amount', 'smoke_density', 'smoke_size', 'smoke_life',
+                         'smoke_seed', 'smoke_auto_colour'):
+                col.prop(settings, name)
+            row = col.row()
+            row.enabled = not settings.smoke_auto_colour
+            row.prop(settings, 'smoke_colour')
+        layout.separator()
+        if (settings.marks_on or settings.smoke_on) and not effects.is_baked(context.object):
+            layout.label(text='Bake the car physics first', icon='INFO')
+        layout.operator(effects.OBJECT_OT_carUpdateEffects.bl_idname, text='Update Effects', icon='FILE_REFRESH')
+
+
 def menu_entries(menu, context):
     menu.layout.operator(car_rig.OBJECT_OT_armatureCarDeformationRig.bl_idname, text="Car (deformation rig)",
                          icon='AUTO')
@@ -237,24 +354,36 @@ classes = (
     RIGACAR_PT_rigProperties,
     RIGACAR_PT_physicsProperties,
     RIGACAR_PT_groundSensorsProperties,
+    RIGACAR_PT_setupView,
     RIGACAR_PT_animationRigView,
     RIGACAR_PT_wheelsAnimationView,
     RIGACAR_PT_physicsView,
+    RIGACAR_PT_effectsView,
+    RIGACAR_PT_partsView,
     RIGACAR_PT_groundSensorsView,
 )
 
 
 def register():
+    if bpy.app.version < (4, 0, 0):
+        raise RuntimeError('Rigacar needs Blender 4.0 or newer. This is Blender %s, which has no bone collections, '
+                           'and the rig is built on them.' % bpy.app.version_string)
     bpy.types.VIEW3D_MT_armature_add.append(menu_entries)
     for c in classes:
         bpy.utils.register_class(c)
     car_rig.register()
     bake_operators.register()
+    effects.register()
+    equipment.register()
+    setup_operators.register()
     physics_operators.register()
 
 
 def unregister():
     physics_operators.unregister()
+    setup_operators.unregister()
+    equipment.unregister()
+    effects.unregister()
     bake_operators.unregister()
     car_rig.unregister()
     for c in reversed(classes):

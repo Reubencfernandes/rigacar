@@ -506,14 +506,24 @@ class WheelsBakeMixin(object):
             # Slip works in metres and seconds; the keys go back in radians per frame.
             fps = frames_per_second(context.scene)
             to_si = fps * metres_per_unit(context.object, context.scene)
-            surface = slip.surface_speeds([d * to_si for d in rolling], [d * to_si for d in sideways],
-                                          1.0 / fps, driven)
+            ground, across = [d * to_si for d in rolling], [d * to_si for d in sideways]
+            surface = slip.surface_speeds(ground, across, 1.0 / fps, driven)
             rolling = [s / to_si for s in surface]
+            self._bake_tyre_slip(context, bone.name.replace('MCH-Wheel.rotation', 'Tyre.slip'), frames,
+                                 [physics.slip_speed(*speeds) for speeds in zip(ground, across, surface)])
 
         for f, distance in self._wheel_keys(frames, [d / radius for d in rolling]):
             kf = fc_rot.keyframe_points.insert(f, distance)
             kf.interpolation = 'LINEAR'
             kf.type = 'JITTER'
+
+
+    def _bake_tyre_slip(self, context, property_name, frames, slips):
+        """Keys how fast a tyre scrubs over the ground: tyre marks and smoke are made from it."""
+        clear_property_animation(context, property_name)
+        fcurve = create_property_animation(context, property_name, group_name='Physics')
+        write_keyframes(fcurve, physics.reduce_keys([(self.frame_start, slips[0] if slips else .0)] +
+                                                    list(zip(frames, slips)), .02))
 
 
 class ANIM_OT_carWheelsRotationBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin):
@@ -698,8 +708,11 @@ class ANIM_OT_carClearSteeringWheelsRotation(bpy.types.Operator):
                                                     "Drift keys you set by hand are kept",
                                         default=True)
     clear_physics: bpy.props.BoolProperty(name="Suspension and bumps",
-                                          description="Clear the baked body pitch, roll and heave and the wheel bumps",
+                                          description="Clear the baked body pitch, roll and heave, the wheel bumps, "
+                                                      "and the baked speed, pedals and lights",
                                           default=True)
+    clear_effects: bpy.props.BoolProperty(name="Tyre marks and smoke",
+                                          description="Remove the tyre marks, smoke and dust", default=True)
 
     def draw(self, context):
         self.layout.use_property_decorate = False
@@ -708,6 +721,7 @@ class ANIM_OT_carClearSteeringWheelsRotation(bpy.types.Operator):
         self.layout.prop(self, property='clear_wheels')
         self.layout.prop(self, property='clear_drift')
         self.layout.prop(self, property='clear_physics')
+        self.layout.prop(self, property='clear_effects')
 
     @classmethod
     def poll(cls, context):
@@ -716,7 +730,8 @@ class ANIM_OT_carClearSteeringWheelsRotation(bpy.types.Operator):
 
     def execute(self, context):
         re_wheel_propname = re.compile(r'^Wheel\.rotation\.(Ft|Bk)\.[LR](\.\d+)?$')
-        re_physics_propname = re.compile(r'^(Body\.(pitch|roll|heave)|Wheel\.bump\.(Ft|Bk)\.[LR](\.\d+)?)$')
+        re_physics_propname = re.compile(r'^(Body\.(pitch|roll|heave)|Car\.(speed|throttle|brake|revs)|'
+                                         r'Lights\.(brake|reverse)|(Wheel\.bump|Tyre\.slip)\.(Ft|Bk)\.[LR](\.\d+)?)$')
         for prop in context.object.keys():
             if prop == 'Steering.rotation':
                 clear_property_animation(context, prop, remove_keyframes=self.clear_steering)
@@ -726,6 +741,10 @@ class ANIM_OT_carClearSteeringWheelsRotation(bpy.types.Operator):
                 clear_property_animation(context, prop, remove_keyframes=self.clear_physics)
         if self.clear_drift:
             clear_baked_drift(context.object)
+        if self.clear_effects:
+            from . import effects
+            effects.remove_effect(context.object, effects.MARKS_KEY)
+            effects.remove_effect(context.object, effects.SMOKE_KEY)
         # this is a hack to force Blender to take into account the modification
         # of the properties by changing the object mode.
         # Don't know yet if it is specific to blender 2.80

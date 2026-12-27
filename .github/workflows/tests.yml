@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        blender: ['5.2.2', '4.5.16']
+        blender: ['5.2.2', '4.5.16', '4.2.23']
     steps:
       - uses: actions/checkout@v4
 
@@ -45,6 +45,9 @@ jobs:
 
       - name: Background test (scripts and render farms)
         run: $BLENDER --background --factory-startup --python tests/background.py
+
+      - name: Set-up, working parts, speed and effects
+        run: $BLENDER --background --factory-startup --python tests/features.py
 
       - name: End-to-end test (with a window)
         run: xvfb-run -a -s "-screen 0 1600x1000x24" $BLENDER --factory-startup --python tests/e2e.py

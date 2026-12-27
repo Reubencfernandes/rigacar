@@ -78,11 +78,12 @@ class WheelSlipTest(unittest.TestCase):
         # Accelerates from standstill at 3 m/s² for two seconds.
         return [3.0 * i * DT for i in range(48)]
 
-    def test_grip_rolls_exactly(self):
+    def test_grip_rolls_almost_freely(self):
         speeds = self.launch()
         slip = physics.WheelSlip(grip=1.0)
         out = slip.surface_speeds(speeds, [0.0] * len(speeds), DT, driven=True)
-        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(speeds, out)))
+        self.assertTrue(all(a <= b <= a * 1.05 + 1e-9 for a, b in zip(speeds, out)))
+        self.assertEqual(speeds, slip.surface_speeds(speeds, [0.0] * len(speeds), DT, driven=False))
 
     def test_driven_wheels_spin_on_mud(self):
         speeds = self.launch()
@@ -110,6 +111,108 @@ class WheelSlipTest(unittest.TestCase):
         speeds = [-2.0] * 24
         out = physics.WheelSlip(grip=.35).surface_speeds(speeds, [0.0] * 24, DT, driven=True)
         self.assertTrue(all(v < 0 for v in out))
+
+
+    def ratio_after(self, grip, share, start=0.0, seconds=1.0, driven=True):
+        """Surface over ground speed after a time spent using this share of the grip (negative: braking)."""
+        count = int(seconds / DT) + 1
+        speeds = [start + share * grip * physics.GRAVITY * i * DT for i in range(count + 4)]
+        out = physics.WheelSlip(grip=grip, drive='AWD').surface_speeds(speeds, [0.0] * len(speeds), DT, driven)
+        return out[count - 1] / speeds[count - 1]
+
+    def test_slips_a_little_within_grip_on_any_surface(self):
+        for grip in (1.0, .35, .1):
+            self.assertAlmostEqual(self.ratio_after(grip, .5), 1.03, delta=.01)
+            self.assertAlmostEqual(self.ratio_after(grip, -.5, start=20), .97, delta=.01)
+
+    def test_spins_past_grip_even_on_asphalt(self):
+        self.assertGreater(self.ratio_after(1.0, 1.5), 1.5)
+
+    def test_locks_past_grip_even_on_asphalt(self):
+        self.assertLess(self.ratio_after(1.0, -1.3, start=40), .05)
+
+    def test_spin_is_bounded_and_dies_out(self):
+        speeds = [12.0 * i * DT for i in range(72)] + [12.0 * 71 * DT] * 48
+        out = physics.WheelSlip(grip=.3).surface_speeds(speeds, [0.0] * len(speeds), DT, driven=True)
+        self.assertLess(max(o - v for o, v in zip(out, speeds)), physics.WheelSlip.MAX_SPIN + 6)
+        self.assertAlmostEqual(out[-1], speeds[-1], delta=.1)
+
+    def test_settings_switch_slip_off(self):
+        speeds = [9.0 * i * DT for i in range(48)] + [9.0 * (47 - i) * DT for i in range(48)]
+        slip = physics.WheelSlip(grip=.1, wheelspin=0, brake_lock=0, drift_spin=0)
+        out = slip.surface_speeds(speeds, [1.0] * len(speeds), DT, driven=True)
+        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(speeds, out)))
+
+
+class SharedGripTest(unittest.TestCase):
+
+    def slide(self, lateral, longitudinal):
+        return physics.drift_angles([-lateral] * 96, [14] * 96, DT, 1.0,
+                                    longitudinal_acceleration=[longitudinal] * 96)[-1]
+
+    def test_braking_into_a_corner_slides_sooner(self):
+        self.assertEqual(self.slide(7, 0), 0)
+        self.assertGreater(self.slide(7, -6), math.radians(2))
+
+    def test_straight_braking_stays_straight(self):
+        self.assertEqual(self.slide(0, -9), 0)
+
+
+class SpeedProfileTest(unittest.TestCase):
+
+    def test_slows_for_the_bend_within_every_limit(self):
+        curvatures = [0.0] * 200 + [1 / 20] * 60 + [0.0] * 200
+        v = physics.speed_profile(curvatures, .5, 30, 4, 8, 7, start_speed=0, end_speed=0)
+        self.assertEqual((v[0], v[-1]), (0, 0))
+        self.assertLessEqual(max(v[200:260]), math.sqrt(7 * 20) + 1e-9)
+        for a, b in zip(v, v[1:]):
+            gained = (b * b - a * a) / (2 * .5)
+            self.assertLess(gained, 4 + 1e-6)
+            self.assertGreater(gained, -8 - 1e-6)
+
+    def test_steady_speed_takes_the_expected_time(self):
+        d = physics.distances_over_time([10.0] * 101, 1.0, DT)
+        self.assertEqual(len(d) - 1, 240)
+        self.assertAlmostEqual(d[120], 50, places=6)
+        self.assertEqual(d[-1], 100)
+
+    def test_standing_start_moves_off(self):
+        v = physics.speed_profile([0.0] * 101, .5, 10, 3, 6, 7, start_speed=0, end_speed=0)
+        d = physics.distances_over_time(v, .5, DT)
+        self.assertTrue(all(b >= a for a, b in zip(d, d[1:])))
+        self.assertAlmostEqual(d[24], .5 * 3 * 1 ** 2, delta=.05)
+
+    def test_closed_track_joins_up(self):
+        curvatures = [1 / 10] * 40 + [0.0] * 200
+        v = physics.speed_profile(curvatures, .5, 40, 4, 8, 7, cyclic=True)
+        self.assertAlmostEqual(v[0], v[-1], delta=.5)
+
+
+class DriverTest(unittest.TestCase):
+
+    def test_pedals(self):
+        throttle, brake = physics.pedals([10, 10, 10, 10], [3, 0, -.4, -5])
+        self.assertGreater(throttle[0], .4)
+        self.assertTrue(0 < throttle[1] < .1, 'cruising needs a little throttle')
+        self.assertEqual((throttle[2], brake[2]), (0, 0), 'lifting off is not braking')
+        self.assertGreater(brake[3], .4)
+
+    def test_reversing_faster_is_throttle(self):
+        throttle, brake = physics.pedals([-3], [-2])
+        self.assertTrue(throttle[0] > 0 and brake[0] == 0)
+
+    def test_brake_light_does_not_flicker(self):
+        lights = physics.brake_lights([.5, 0, .5, 0, 0, 0, 0, 0, 0], [5] * 9, DT)
+        self.assertEqual(lights[:4], [1, 1, 1, 1])
+        self.assertEqual(lights[-1], 0)
+        self.assertEqual(physics.brake_lights([0], [0], DT), [1.0])
+
+    def test_revs_stay_in_range_and_change_gear(self):
+        speeds = [i * .25 for i in range(240)]
+        revs = physics.engine_revs(speeds, [1.0] * 240, 60, DT)
+        self.assertTrue(all(0 < r <= 1 for r in revs))
+        drops = sum(1 for a, b in zip(revs, revs[1:]) if b < a - .02)
+        self.assertGreater(drops, 4, 'the needle falls at each change up')
 
 
 class RoadTest(unittest.TestCase):

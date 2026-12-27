@@ -174,9 +174,9 @@ def object_bounds_xyz(*objs):
     return xyz if xyz[0] != inf else None
 
 
-def define_custom_property(target, name, value, description=None, overridable=True):
-    rna_idprop_ui_create(target, name, default=value, description=description, overridable=overridable, min=-inf,
-                         max=inf)
+def define_custom_property(target, name, value, description=None, overridable=True, low=-inf, high=inf):
+    rna_idprop_ui_create(target, name, default=value, description=description, overridable=overridable, min=low,
+                         max=high)
 
 
 RE_MCH_WHEEL = re.compile(r'^MCH-Wheel\.((Ft|Bk)\.[LR](\.\d+)?)$')
@@ -187,6 +187,17 @@ BODY_PHYSICS_CHANNELS = (
     ('Body.pitch', 'rotation_euler', 0, -1.0, "Baked physics: pitch of the body in radians, nose up"),
     ('Body.roll', 'rotation_euler', 1, -1.0, "Baked physics: roll of the body in radians, leaning right"),
     ('Body.heave', 'location', 2, 1.0, "Baked physics: lift of the body"),
+)
+
+
+# What the driver, the dashboard and the lights do, baked with the physics.
+DRIVE_CHANNELS = (
+    ('Car.speed', "Baked physics: speed of the car, in the unit chosen for the bake"),
+    ('Car.throttle', "Baked physics: accelerator pedal, from 0 to 1"),
+    ('Car.brake', "Baked physics: brake pedal, from 0 to 1"),
+    ('Car.revs', "Baked physics: engine speed, from 0 to 1 at the red line"),
+    ('Lights.brake', "Brake lights. Baked with the car physics, or set by hand"),
+    ('Lights.reverse', "Reversing lights. Baked with the car physics, or set by hand"),
 )
 
 
@@ -203,6 +214,68 @@ def enumerate_ground_sensors(bones):
         for bone in bones:
             if bone.name.startswith('GroundSensor.Bk'):
                 yield bone
+
+
+GROUND_ASIDE = 'Ground projection aside'
+GROUND_LIFT = 'Ground projection lift'
+
+
+def set_ground_lift(ob, bone, raycast):
+    """Makes casting rays at the ground reliable, for a sensor that keeps its height above it.
+
+    A shrinkwrap that casts rays measures its distance back along the ray: right when the ground is below
+    the sensor, but it buries the wheel when the ground is above. So raycasting lands on the surface itself
+    and a second constraint lifts the sensor from there.
+    Rays also slip through the seam between two faces, which a car driven along an edge of the mesh, such as
+    the middle of a grid, meets all the time. So the ray is cast a few millimetres aside, and the lift
+    brings the sensor back.
+    """
+    projection = bone.constraints['Ground projection']
+    height = abs(bone.bone.head_local.z)
+    # One slider for the three of them, kept on the rig: a constraint that read its own bone would be a loop.
+    slider = ground_influence_property(bone)
+    influence = ob.get(slider, projection.influence)
+    for name in (GROUND_ASIDE, GROUND_LIFT):
+        old = bone.constraints.get(name)
+        if old is not None:
+            old.driver_remove('influence')
+            bone.constraints.remove(old)
+    projection.driver_remove('influence')
+    projection.influence = influence
+    projection.distance = 0 if raycast else height
+    if not raycast:
+        if slider in ob.keys():
+            del ob[slider]
+        return
+    define_custom_property(ob, name=slider, value=float(influence), low=.0, high=1.0,
+                           description='How closely this sensor follows the ground')
+    aside = (height * .0103, height * .0067, 0)
+    _constant_offset(ob, bone, GROUND_ASIDE, aside, after=False)
+    _constant_offset(ob, bone, GROUND_LIFT, (-aside[0], -aside[1], height), after=True)
+    for name in (GROUND_ASIDE, 'Ground projection', GROUND_LIFT):
+        create_constraint_influence_driver(ob, bone.constraints[name], '["%s"]' % slider)
+
+
+def ground_influence_property(bone):
+    return 'Ground.influence.%s' % bone.name.partition('.')[2]
+
+
+def _constant_offset(ob, bone, name, offset, after):
+    """Moves a sensor by a fixed amount just before or after its ground projection."""
+    cns = bone.constraints.new('TRANSFORM')
+    cns.name = name
+    # Any motion of the target maps to the same place: a constant offset.
+    cns.target = ob
+    cns.subtarget = 'Root'
+    cns.map_from = cns.map_to = 'LOCATION'
+    cns.owner_space = cns.target_space = 'LOCAL'
+    for axis, value in zip('xyz', offset):
+        setattr(cns, 'from_min_%s' % axis, -1)
+        setattr(cns, 'from_max_%s' % axis, 1)
+        setattr(cns, 'to_min_%s' % axis, value)
+        setattr(cns, 'to_max_%s' % axis, value)
+        setattr(cns, 'map_to_%s_from' % axis, axis.upper())
+    bone.constraints.move(len(bone.constraints) - 1, bone.constraints.find('Ground projection') + (1 if after else 0))
 
 
 def has_driver(ob, data_path, index):
@@ -271,6 +344,16 @@ def ensure_physics_channels(ob):
             if pose_bone is not None and not has_driver(ob, pose_bone.path_from_id('location'), 2):
                 create_property_driver(ob, pose_bone, 'location', 2, property_name)
                 added = True
+        slip_name = 'Tyre.slip.%s' % suffix
+        if slip_name not in ob.keys():
+            define_custom_property(ob, name=slip_name, value=.0,
+                                   description="Baked physics: how fast the tyre scrubs over the ground, in m/s")
+            added = True
+
+    for property_name, description in DRIVE_CHANNELS:
+        if property_name not in ob.keys():
+            define_custom_property(ob, name=property_name, value=.0, description=description)
+            added = True
     return added
 
 
@@ -721,7 +804,7 @@ class ArmatureGenerator(object):
 
             mch_root_axle_front = amt.edit_bones.new('MCH-Root.Axle.Ft')
             mch_root_axle_front.head = self.dimension.wheels_front_position
-            mch_root_axle_front.head.z = 0.001
+            mch_root_axle_front.head.z = 0
             mch_root_axle_front.tail = mch_root_axle_front.head
             mch_root_axle_front.tail.y += self.dimension.length / 6
             mch_root_axle_front.parent = groundsensor_axle_front

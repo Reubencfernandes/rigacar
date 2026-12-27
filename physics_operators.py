@@ -27,6 +27,7 @@ import mathutils
 
 from . import physics
 from . import car_rig
+from . import effects
 from .bake_operators import (BakingOperator, WheelsBakeMixin, SteeringBakeMixin, DRIFT_DATA_PATH, DRIFT_INDEX,
                              clear_baked_drift, clear_property_animation, create_property_animation, cursor,
                              ensure_fcurve, frames_per_second, metres_per_unit, write_keyframes)
@@ -155,7 +156,29 @@ class ANIM_OT_carPhysicsBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin
                                         default=math.radians(5), subtype='ANGLE',
                                         description='How far the body leans out of a 1 g corner')
 
+    bake_driving: bpy.props.BoolProperty(name='Dashboard', default=True,
+                                         description='Works out the speed, the engine revs, the pedals, and the brake '
+                                                     'and reversing lights from the motion of the car')
+    speed_unit: bpy.props.EnumProperty(name='Speed In', default='KMH',
+                                       items=[('KMH', 'km/h', 'Kilometres an hour'), ('MPH', 'mph', 'Miles an hour')],
+                                       description='Unit of the baked speed, to match the dial of the car')
+    engine_top_speed: bpy.props.FloatProperty(name='Top Speed', min=10, max=600, default=250,
+                                              description='Speed at the red line in top gear, which sets when the '
+                                                          'engine changes gear')
+    stop_lights: bpy.props.BoolProperty(name='Brake Lights When Stopped', default=True,
+                                        description='Keeps the brake lights on while the car stands still')
+
+    tyre_marks: bpy.props.BoolProperty(name='Tyre Marks', default=False, options={'SKIP_SAVE'},
+                                       description='Leaves marks where the tyres slide. Their look is set in the '
+                                                   'Effects panel')
+    smoke: bpy.props.BoolProperty(name='Smoke and Dust', default=False, options={'SKIP_SAVE'},
+                                  description='Throws up smoke, dust, spray or mud to suit the surface. Its look is '
+                                              'set in the Effects panel')
+
     def invoke(self, context, event):
+        # The effects this car already has stay on.
+        settings = context.object.rigacar
+        self.tyre_marks, self.smoke = settings.marks_on, settings.smoke_on
         return BakingOperator.invoke(self, context, event)
 
     def draw(self, context):
@@ -211,6 +234,21 @@ class ANIM_OT_carPhysicsBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin
         col.prop(self, 'pitch_per_g')
         col.prop(self, 'roll_per_g')
 
+        box = layout.box()
+        box.prop(self, 'bake_driving', icon='AUTO')
+        col = box.column(align=True)
+        col.active = self.bake_driving
+        col.prop(self, 'speed_unit')
+        col.prop(self, 'engine_top_speed')
+        col.prop(self, 'stop_lights')
+
+        box = layout.box()
+        box.label(text='Effects', icon='PARTICLES')
+        col = box.column(align=True)
+        col.active = self.bake_wheels
+        col.prop(self, 'tyre_marks')
+        col.prop(self, 'smoke')
+
         layout.prop(self, 'keyframe_tolerance')
 
     def execute(self, context):
@@ -231,8 +269,9 @@ class ANIM_OT_carPhysicsBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin
         dt = 1.0 / frames_per_second(scene)
         notes = []
         try:
+            motion = self._root_motion(context, frames, dt)
             if self.bake_drift:
-                notes.append('drift up to %.0f°' % math.degrees(self._bake_drift(context, frames, dt)))
+                notes.append('drift up to %.0f°' % math.degrees(self._bake_drift(context, frames, dt, motion)))
             if self.bake_steering:
                 self._bake_steering(context)
             if self.bake_wheels:
@@ -243,19 +282,60 @@ class ANIM_OT_carPhysicsBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin
             if self.bake_suspension:
                 pitch, roll = self._bake_suspension(context, frames, dt)
                 notes.append('pitch up to %.1f°, roll up to %.1f°' % (math.degrees(pitch), math.degrees(roll)))
+            if self.bake_driving:
+                notes.append('top speed %.0f %s' % self._bake_driving(context, frames, dt, motion))
+            rig.rigacar.surface = self.surface
+            rig.rigacar.marks_on, rig.rigacar.smoke_on = self.tyre_marks, self.smoke
+            if self.bake_wheels or not (self.tyre_marks or self.smoke):
+                notes += effects.update_effects(context, rig, self.frame_start, self.frame_end)
         finally:
             scene.frame_set(frame_current)
 
         surface = dict((item[0], item[1]) for item in SURFACE_ITEMS)[self.surface]
         self.report({'INFO'}, 'Baked car physics on %s%s' % (surface, (': ' + ', '.join(notes)) if notes else ''))
+        asked = max((abs(a) for a in motion[0]), default=0.0) / physics.GRAVITY
+        if asked > max(1.5 * self.grip, .3) and asked > self.grip + .3:
+            self.report({'WARNING'}, 'The tightest corner is taken at %.1f g, far beyond what tyres hold here (%.2g g). '
+                                     'Drive slower or widen the bend: Follow Path can set the speed for you'
+                        % (asked, self.grip))
         return {'FINISHED'}
 
     def _smoothing(self, dt):
         """Frames on each side to average accelerations over, about a tenth of a second."""
         return max(1, int(round(.08 / dt)))
 
+    def _root_motion(self, context, frames, dt):
+        """(sideways acceleration, forward speed, forward acceleration) of the car's path at each frame, in SI units."""
+        rig = context.object
+        if 'Root' not in rig.pose.bones:
+            zeros = [0.0] * len(frames)
+            return zeros, zeros, zeros
+        unit = context.scene.unit_settings.scale_length or 1.0
+        samples = sample_bones(context, rig, ['Root'], frames)['Root']
+        positions = [head * unit for _, head, _ in samples]
+        radius = self._smoothing(dt)
+        velocities = smoothed_vector_derivative(positions, dt, radius)
+        accelerations = smoothed_vector_derivative(velocities, dt, radius)
+
+        lateral, forward_speed, forward_acceleration = [], [], []
+        for (matrix, _, _), velocity, acceleration in zip(samples, velocities, accelerations):
+            # The car faces -Y: its heading is the Root bone's -Y axis, flattened onto the ground.
+            heading = -matrix.col[1].xyz
+            heading.z = 0
+            if heading.length < 1e-6:
+                lateral.append(0.0)
+                forward_speed.append(0.0)
+                forward_acceleration.append(0.0)
+                continue
+            heading.normalize()
+            right = heading.cross(WORLD_UP)
+            lateral.append(acceleration.dot(right))
+            forward_speed.append(velocity.dot(heading))
+            forward_acceleration.append(acceleration.dot(heading))
+        return lateral, forward_speed, forward_acceleration
+
     @cursor('WAIT')
-    def _bake_drift(self, context, frames, dt):
+    def _bake_drift(self, context, frames, dt, motion):
         """Keys the Drift control from how much each corner asks of the tyres. Returns the largest angle."""
         rig = context.object
         drift = rig.pose.bones.get('Drift')
@@ -264,30 +344,11 @@ class ANIM_OT_carPhysicsBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin
         if drift.rotation_mode in ('QUATERNION', 'AXIS_ANGLE'):
             drift.rotation_mode = 'ZYX'
         clear_baked_drift(rig, frames[0], frames[-1], keyframe_type=None)
-
-        unit = context.scene.unit_settings.scale_length or 1.0
-        samples = sample_bones(context, rig, ['Root'], frames)['Root']
-        positions = [head * unit for _, head, _ in samples]
-        radius = self._smoothing(dt)
-        velocities = smoothed_vector_derivative(positions, dt, radius)
-        accelerations = smoothed_vector_derivative(velocities, dt, radius)
-
-        lateral, forward_speed = [], []
-        for (matrix, _, _), velocity, acceleration in zip(samples, velocities, accelerations):
-            # The car faces -Y: its heading is the Root bone's -Y axis, flattened onto the ground.
-            heading = -matrix.col[1].xyz
-            heading.z = 0
-            if heading.length < 1e-6:
-                lateral.append(0.0)
-                forward_speed.append(0.0)
-                continue
-            heading.normalize()
-            right = heading.cross(WORLD_UP)
-            lateral.append(acceleration.dot(right))
-            forward_speed.append(velocity.dot(heading))
+        lateral, forward_speed, forward_acceleration = motion
 
         angles = physics.drift_angles(lateral, forward_speed, dt, self.grip, self.drift_strength,
-                                      self.drift_max_angle, self.drift_onset)
+                                      self.drift_max_angle, self.drift_onset,
+                                      longitudinal_acceleration=forward_acceleration)
 
         # Drift turns about its own Z axis, which points down in Rigacar's rigs: flip to the world's sense.
         drift_z = rig.matrix_world.to_3x3() @ rig.data.bones['Drift'].matrix_local.to_3x3().col[2]
@@ -384,6 +445,36 @@ class ANIM_OT_carPhysicsBake(bpy.types.Operator, BakingOperator, WheelsBakeMixin
 
         return max(abs(v) for v in channels[0][1]), max(abs(v) for v in channels[1][1])
 
+    @cursor('WAIT')
+    def _bake_driving(self, context, frames, dt, motion):
+        """Keys what the driver does and the dashboard shows. Returns the top speed and its unit."""
+        _, speeds, accelerations = motion
+        factor, unit = (3.6, 'km/h') if self.speed_unit == 'KMH' else (2.236936, 'mph')
+        throttle, brake = physics.pedals(speeds, accelerations, full_brake=max(6.0 * self.grip, 1.5),
+                                         full_throttle=max(5.0 * min(self.grip, 1.0), 1.0))
+        revs = physics.engine_revs(speeds, throttle, self.engine_top_speed / factor, dt)
+        smoothing = max(1, int(round(.06 / dt)))
+        channels = (
+            ('Car.speed', [abs(v) * factor for v in speeds], .05),
+            ('Car.throttle', physics.smooth(throttle, smoothing), .004),
+            ('Car.brake', physics.smooth(brake, smoothing), .004),
+            ('Car.revs', revs, .003),
+            ('Lights.brake', physics.brake_lights(brake, speeds, dt, stopped=self.stop_lights), 0),
+            ('Lights.reverse', [1.0 if v < -.1 else 0.0 for v in speeds], 0),
+        )
+        for property_name, values, tolerance in channels:
+            clear_property_animation(context, property_name)
+            fcurve = create_property_animation(context, property_name, group_name='Driving')
+            points = list(zip(frames, values))
+            if tolerance:
+                write_keyframes(fcurve, physics.reduce_keys(points, tolerance))
+            else:
+                # A lamp is on or off: a key at each change, held until the next.
+                write_keyframes(fcurve, [p for k, p in enumerate(points) if k == 0 or p[1] != points[k - 1][1]])
+                for point in fcurve.keyframe_points:
+                    point.interpolation = 'CONSTANT'
+        return max(channels[0][1], default=0.0), unit
+
     @staticmethod
     def _wheelbase_and_track(rig, suffixes, unit):
         """Distance between the axles and between the sides, in metres, from the rest pose."""
@@ -476,6 +567,7 @@ class OBJECT_OT_carRigSetGround(bpy.types.Operator):
                 cns.use_project_opposite = True
                 cns.cull_face = 'OFF'
                 cns.project_limit = 0
+                car_rig.set_ground_lift(rig, sensor, ground is not None and self.method == 'PROJECT')
                 count += 1
             limit = sensor.constraints.get('Ground projection limitation')
             if limit is not None:
@@ -486,6 +578,37 @@ class OBJECT_OT_carRigSetGround(bpy.types.Operator):
         else:
             self.report({'INFO'}, '%d sensors follow %s' % (count, ground.name))
         return {'FINISHED'}
+
+
+def path_points(context, curve):
+    """World positions along the first spline of a curve, as Follow Path drives it, and whether it is closed."""
+    copy = curve.copy()
+    copy.data = curve.data.copy()
+    try:
+        # Only the line itself: no thickness and no modifiers.
+        copy.modifiers.clear()
+        data = copy.data
+        data.bevel_depth = data.extrude = data.offset = 0
+        data.bevel_object = data.taper_object = None
+        data.bevel_mode = 'ROUND'
+        for spline in list(data.splines)[1:]:
+            data.splines.remove(spline)
+        if not len(data.splines):
+            return [], False
+        cyclic = data.splines[0].use_cyclic_u
+        world = curve.matrix_world
+        context.scene.collection.objects.link(copy)
+        evaluated = copy.evaluated_get(context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        points = [world @ v.co for v in mesh.vertices] if mesh is not None else []
+        evaluated.to_mesh_clear()
+        if cyclic and points:
+            points.append(points[0].copy())
+        return points, cyclic
+    finally:
+        data = copy.data
+        bpy.data.objects.remove(copy)
+        bpy.data.curves.remove(data)
 
 
 class OBJECT_OT_carRigFollowPath(bpy.types.Operator):
@@ -500,8 +623,27 @@ class OBJECT_OT_carRigFollowPath(bpy.types.Operator):
     frame_end: bpy.props.IntProperty(name='End Frame', min=1, default=120)
     easing: bpy.props.EnumProperty(name='Speed', default='EASE',
                                    items=[('EASE', 'Ease In and Out', 'Pull away and stop smoothly'),
-                                          ('LINEAR', 'Constant', 'Same speed from start to end')],
+                                          ('LINEAR', 'Constant', 'Same speed from start to end'),
+                                          ('SPEED', 'Real Speed', 'Drives at a speed you choose, and the last frame '
+                                                                  'follows from it')],
                                    description='How the speed changes along the path')
+    speed: bpy.props.FloatProperty(name='Speed', min=1, max=600, default=60,
+                                   description='Fastest speed along the path')
+    speed_unit: bpy.props.EnumProperty(name='In', default='KMH', items=[('KMH', 'km/h', 'Kilometres an hour'),
+                                                                        ('MPH', 'mph', 'Miles an hour')])
+    slow_for_bends: bpy.props.BoolProperty(name='Slow Down for Bends', default=True,
+                                           description='Brakes before each bend to the speed it can be taken at')
+    cornering: bpy.props.FloatProperty(name='Cornering', min=.05, max=3, default=.7,
+                                       description='Sideways pull allowed in bends, in g. 0.4 is a calm drive and 0.9 '
+                                                   'the limit on dry asphalt; more makes the car drift')
+    acceleration: bpy.props.FloatProperty(name='Acceleration', min=.02, max=3, default=.35,
+                                          description='In g. 0.2 is a calm start and 0.8 a sports car flat out')
+    braking: bpy.props.FloatProperty(name='Braking', min=.02, max=3, default=.6,
+                                     description='In g. 0.3 is gentle and 1 an emergency stop')
+    start_stopped: bpy.props.BoolProperty(name='Start From Rest', default=True)
+    end_stopped: bpy.props.BoolProperty(name='Stop at the End', default=True)
+    fit_scene: bpy.props.BoolProperty(name='Fit Scene Length', default=True,
+                                      description='Ends the scene when the car arrives')
     reverse: bpy.props.BoolProperty(name='Reverse', default=False,
                                     description='Drive from the end of the curve to its start')
 
@@ -524,9 +666,26 @@ class OBJECT_OT_carRigFollowPath(bpy.types.Operator):
         layout.prop_search(self, 'curve', context.scene, 'objects', icon='CURVE_DATA')
         col = layout.column(align=True)
         col.prop(self, 'frame_start')
-        col.prop(self, 'frame_end')
+        if self.easing != 'SPEED':
+            col.prop(self, 'frame_end')
         layout.prop(self, 'easing')
         layout.prop(self, 'reverse')
+        if self.easing == 'SPEED':
+            box = layout.box()
+            row = box.row(align=True)
+            row.prop(self, 'speed')
+            row.prop(self, 'speed_unit', text='')
+            box.prop(self, 'slow_for_bends')
+            col = box.column(align=True)
+            col.prop(self, 'acceleration')
+            col.prop(self, 'braking')
+            row = col.row()
+            row.enabled = self.slow_for_bends
+            row.prop(self, 'cornering')
+            col = box.column(align=True)
+            col.prop(self, 'start_stopped')
+            col.prop(self, 'end_stopped')
+            col.prop(self, 'fit_scene')
 
     def execute(self, context):
         rig = context.object
@@ -534,6 +693,16 @@ class OBJECT_OT_carRigFollowPath(bpy.types.Operator):
         if curve is None or curve.type != 'CURVE':
             self.report({'ERROR'}, 'Choose a curve object for the path')
             return {'CANCELLED'}
+        timing, top = None, 0.0
+        if self.easing == 'SPEED':
+            timing, top = self._drive(context, curve)
+            if timing is None:
+                self.report({'ERROR'}, 'The curve is too short to drive along')
+                return {'CANCELLED'}
+            self.frame_end = self.frame_start + len(timing) - 1
+            if self.frame_end - self.frame_start > 100000:
+                self.report({'ERROR'}, 'That would take over 100,000 frames. Drive faster or shorten the curve')
+                return {'CANCELLED'}
         if self.frame_end <= self.frame_start:
             self.report({'ERROR'}, 'The end frame must come after the start frame')
             return {'CANCELLED'}
@@ -563,23 +732,86 @@ class OBJECT_OT_carRigFollowPath(bpy.types.Operator):
             rig.animation_data.action = bpy.data.actions.new('%sAction' % rig.name)
         data_path = cns.path_from_id('offset_factor')
         start, end = (1.0, 0.0) if self.reverse else (0.0, 1.0)
-        for frame, factor in ((self.frame_start, start), (self.frame_end, end)):
-            cns.offset_factor = factor
-            rig.keyframe_insert(data_path, frame=frame, group='Root')
         fcurve = ensure_fcurve(rig, data_path, 0, 'Root')
-        for point in fcurve.keyframe_points:
-            point.interpolation = 'BEZIER' if self.easing == 'EASE' else 'LINEAR'
-            point.handle_left_type = point.handle_right_type = 'AUTO_CLAMPED'
-        fcurve.update()
+        # Keys of an earlier drive, over other frames, would run on after this one.
+        fcurve.keyframe_points.clear()
+        if timing is not None:
+            keys = [(self.frame_start + i, start + (end - start) * share) for i, share in enumerate(timing)]
+            for frame, factor in keys:
+                key = fcurve.keyframe_points.insert(frame, factor, options={'FAST'})
+                key.interpolation = 'LINEAR'
+            fcurve.update()
+            if self.fit_scene:
+                context.scene.frame_end = max(self.frame_end, context.scene.frame_start + 1)
+        else:
+            for frame, factor in ((self.frame_start, start), (self.frame_end, end)):
+                fcurve.keyframe_points.insert(frame, factor)
+            for point in fcurve.keyframe_points:
+                point.interpolation = 'BEZIER' if self.easing == 'EASE' else 'LINEAR'
+                point.handle_left_type = point.handle_right_type = 'AUTO_CLAMPED'
+            fcurve.update()
 
         curve_scale = curve.matrix_world.to_scale()
         if max(abs(abs(s) - 1.0) for s in curve_scale) > 1e-3:
             self.report({'WARNING'}, '%s is scaled, which distorts the car in bends: apply its scale '
                                      '(Object > Apply > Scale)' % curve.name)
+        elif timing is not None:
+            seconds = (self.frame_end - self.frame_start) / frames_per_second(context.scene)
+            self.report({'INFO'}, '%s follows %s in %.1f seconds, up to %.0f %s, until frame %d' % (
+                rig.name, curve.name, seconds, top, 'km/h' if self.speed_unit == 'KMH' else 'mph', self.frame_end))
         else:
             self.report({'INFO'}, '%s follows %s from frame %d to %d' % (rig.name, curve.name, self.frame_start,
                                                                          self.frame_end))
         return {'FINISHED'}
+
+    def _drive(self, context, curve):
+        """(share of the path travelled at each frame, top speed reached), or (None, 0) on too short a path."""
+        unit = context.scene.unit_settings.scale_length or 1.0
+        points, cyclic = path_points(context, curve)
+        lengths = [0.0]
+        for a, b in zip(points, points[1:]):
+            lengths.append(lengths[-1] + (b - a).length * unit)
+        total = lengths[-1]
+        if total < .5:
+            return None, 0.0
+        # Evenly spaced points, about every quarter of a metre.
+        count = max(8, min(20000, int(round(total / .25))))
+        spacing = total / count
+        even, k = [], 0
+        for i in range(count + 1):
+            distance = min(i * spacing, total)
+            while k < len(lengths) - 2 and lengths[k + 1] < distance:
+                k += 1
+            span = lengths[k + 1] - lengths[k]
+            even.append(points[k].lerp(points[k + 1], (distance - lengths[k]) / span if span > 0 else 0.0) * unit)
+        if self.reverse:
+            even.reverse()
+
+        # How sharply the path turns, measured over a couple of metres so the curve's own facets don't count as bends.
+        reach = max(1, int(round(1.0 / spacing)))
+        curvatures = []
+        for i in range(count + 1):
+            if cyclic:
+                before, after = even[(i - reach) % count], even[(i + reach) % count]
+            else:
+                before, after = even[max(0, i - reach)], even[min(count, i + reach)]
+            a, b = even[i] - before, after - even[i]
+            a.z = b.z = 0
+            if a.length < 1e-6 or b.length < 1e-6:
+                curvatures.append(0.0)
+                continue
+            curvatures.append(abs(a.angle(b)) / ((a.length + b.length) / 2))
+        curvatures = physics.smooth(curvatures, reach)
+
+        g = physics.GRAVITY
+        factor = 3.6 if self.speed_unit == 'KMH' else 2.236936
+        speeds = physics.speed_profile(
+            curvatures if self.slow_for_bends else [0.0] * len(curvatures), spacing, self.speed / factor,
+            self.acceleration * g, self.braking * g, self.cornering * g,
+            0.0 if self.start_stopped else None, 0.0 if self.end_stopped else None,
+            cyclic and not (self.start_stopped or self.end_stopped))
+        travelled = physics.distances_over_time(speeds, spacing, 1.0 / frames_per_second(context.scene))
+        return [d / total for d in travelled], max(speeds) * factor
 
 
 classes = (
