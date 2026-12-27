@@ -3,10 +3,10 @@
 **Car rigs for Blender in seconds, now with physics.** Rigacar builds a complete animation rig from your car model, then animates
 the wheels, the steering, drifts and the suspension for you, on any surface from dry asphalt to mud and ice.
 
-![A car sliding through a muddy, bumpy bend, all of its motion baked by Rigacar](docs/images/mud-drift.gif)
+![A blue GT-R style sedan drifting through two bends, its motion baked by Rigacar](docs/images/gtr-drift.gif)
 
-*Everything in this animation is baked by Rigacar: the car follows a curve, and the physics bake adds the slide out of the bend, the
-counter-steer, the spinning rear wheels, the body rolling and pitching on its springs, and the wheels riding the bumps.*
+*The car follows a curve, and one physics bake on asphalt adds the rest: the slides, the counter-steer, the spinning wheels and the
+body leaning on its springs. [See how it was set up](#example-drifting-a-gt-r).*
 
 | Blender | Status |
 |---|---|
@@ -22,6 +22,7 @@ counter-steer, the spinning rear wheels, the body rolling and pitching on its sp
 - [What's new in 9.0](#whats-new-in-90)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Example: drifting a GT-R](#example-drifting-a-gt-r)
 - [Preparing a car model](#preparing-a-car-model)
 - [The rig and its controls](#the-rig-and-its-controls)
 - [Driving the car](#driving-the-car)
@@ -85,6 +86,40 @@ To install from the source instead, link or copy this repository into Blender's 
 7. Play the animation. To start over, press **Clear baked animation** and bake again.
 
 ![Rigacar's tab in the sidebar: Follow Path, the bake buttons, Set Ground and the live physics values](docs/images/ui-sidebar.png)
+
+---
+
+## Example: drifting a GT-R
+
+![The GT-R mid-drift, front wheels steered into the slide](docs/images/gtr-still.png)
+
+This car has close to 900 separate parts, down to the seats, the dashboard and the stitching. Rigacar needs only nine objects to rig it:
+
+1. **Group the parts.** Each wheel is joined into one object (`GTR.Wheel.Ft.L` and so on) and each caliper is a `GTR.WheelBrake.*`.
+   Everything else is parented to an empty named `GTR.Body`, so the doors and the boot keep their own hinges and still open on the rig.
+2. **Rig it** with **Car (deformation rig)**, then **Generate**.
+3. **Draw the road.** The path is an 88 m curve with a left bend of 15 m radius and a right bend of 17 m.
+4. **Follow Path** with *Constant* speed over 151 frames at 24 fps, which is 14 m/s (50 km/h).
+5. **Bake Car Physics** with the settings below. The bends ask for more grip than the tyres have, so the rear slides out to
+   30° in the first bend and swings over to 25° the other way in the second.
+
+![The rig in Pose mode, with the curve the car follows](docs/images/gtr-rig.png)
+
+The same drive as a script, with the rig selected:
+
+```python
+import bpy
+from math import radians
+
+bpy.ops.object.car_rig_follow_path(curve='Drive Path', frame_start=1, frame_end=151, easing='LINEAR')
+bpy.ops.anim.car_physics_bake(
+    frame_start=1, frame_end=151, surface='ASPHALT',
+    grip=.92, drift_onset=.75, drift_strength=1.6,           # slide a little sooner and harder
+    suspension_frequency=2.2, suspension_damping=.55,        # stiff, like a sports car
+    roll_per_g=radians(1.7), pitch_per_g=radians(1.5))
+```
+
+The road, the tyre marks and the camera move are ordinary Blender objects added around the car. Rigacar doesn't make those.
 
 ---
 
@@ -210,6 +245,10 @@ The same bend at the same speed (8.5 m/s through a 10 m radius, which asks for 0
 | Custom | – | – | – | – | Starts from the last preset; edit any value |
 
 **Grip** is the tyres' friction: they hold a lateral acceleration of up to grip × 9.81 m/s². **Seed** changes the pattern of the bumps.
+
+On mud, over bumpy ground, the same bake adds wheelspin, sinking tyres and wheels that ride the ruts:
+
+![A car sliding through a muddy, bumpy bend, all of its motion baked by Rigacar](docs/images/mud-drift.gif)
 
 ### What it bakes
 
@@ -353,7 +392,7 @@ rigacar/
 │   ├── matrix.sh           e2e on several Blender versions (Linux)
 │   └── fixtures/           Kenney's CC0 sports sedan
 └── docs/
-    ├── capture.py          renders every image of this readme from the add-on itself
+    ├── capture.py          renders this readme's images from the add-on itself (except gtr-*)
     └── images/
 ```
 
@@ -442,6 +481,8 @@ Blender 2.8 to 3.x. See the [original documentation](http://digicreatures.net/ar
 - **Webber Takken and contributors**, including Mike for `BakeOptions`, ported it to Blender 4 and 5 and wrote its end-to-end
   tests: [webbertakken/rigacar](https://github.com/webbertakken/rigacar).
 - **Reuben Fernandes** brought it to Blender 5.2 and added car physics, terrain set-up, Follow Path and this documentation.
+- The GT-R scene uses a sky and asphalt textures from [Poly Haven](https://polyhaven.com), licensed CC0. The car is a fan-made model;
+  Nissan and GT-R are trademarks of Nissan, which has no connection with this project.
 - The test car is [Kenney](https://www.kenney.nl)'s sports sedan from the [Car Kit](https://kenney.nl/assets/car-kit), licensed CC0.
 
 Rigacar is free software under the [GNU General Public License v3 or later](LICENSE).
