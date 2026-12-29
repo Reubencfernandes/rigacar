@@ -2,7 +2,7 @@ schema_version = "1.0.0"
 
 # Rigacar as a Blender extension (Blender 4.2 and later). Older Blenders read bl_info in __init__.py.
 id = "rigacar"
-version = "9.1.0"
+version = "9.2.0"
 name = "Rigacar"
 tagline = "Car rigs with baked wheels, steering, drift and suspension"
 maintainer = "Reuben Fernandes"

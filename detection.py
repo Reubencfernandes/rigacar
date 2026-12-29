@@ -86,7 +86,14 @@ FIXED = {'suspension', 'strut', 'shock', 'spring', 'arm', 'wishbone', 'axle', 'a
 CALIPER = {'caliper', 'calipers', 'calliper', 'bremssattel', 'pad', 'pads'}
 
 PART_ROLES = ('STEERING_WHEEL', 'PEDAL_THROTTLE', 'PEDAL_BRAKE', 'PEDAL_CLUTCH', 'NEEDLE_SPEED', 'NEEDLE_REVS',
-              'HEADLIGHT', 'BRAKE_LIGHT', 'REVERSE_LIGHT', 'DOOR', 'BOOT', 'BONNET')
+              'HEADLIGHT', 'BRAKE_LIGHT', 'REVERSE_LIGHT', 'BLINKER', 'DOOR', 'BOOT', 'BONNET')
+
+BLINKER = {'blinker', 'blinkers', 'winker', 'winkers', 'indicator', 'indicators', 'blinklicht', 'clignotant', 'clignotants',
+           'intermitente', 'intermitentes', 'freccia', 'frecce'}
+# Indicators that show something to the driver, switches, and what only holds a lamp.
+NOT_A_BLINKER = {'gear', 'fuel', 'speed', 'rpm', 'temp', 'temperature', 'oil', 'battery', 'dash', 'dashboard', 'cluster', 'gauge',
+                 'interior', 'stalk', 'switch', 'lever', 'arm', 'button', 'housing', 'holder', 'seat', 'seal', 'gasket', 'frame',
+                 'bezel', 'trim'}
 
 DOOR = {'door', 'doors', 'tür', 'tuer', 'porte', 'portiere', 'puerta', 'porta'}
 # Named after a door or boot without being the panel that opens.
@@ -122,6 +129,9 @@ def name_role(name):
         return 'NEEDLE'
 
     lamp = bool(have & LIGHT)
+    if (have & BLINKER or 'turnsignal' in joined or 'turnindicator' in joined or lamp and have & {'turn', 'turning'}) and \
+            not have & NOT_A_BLINKER:
+        return 'BLINKER'
     if not have & {'fog', 'signal', 'indicator', 'turn', 'blinker', 'interior', 'dome', 'boot', 'trunk', 'plate',
                    'license', 'licence', 'door', 'switch', 'stalk', 'overhead', 'cabin', 'roof',
                    'ceiling', 'glove', 'footwell', 'vanity', 'courtesy', 'reading', 'washer'}:

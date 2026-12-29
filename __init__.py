@@ -22,7 +22,7 @@
 bl_info = {
     "name": "Rigacar (Generates Car Rig)",
     "author": "David Gayerie, Webber Takken, Reuben Fernandes",
-    "version": (9, 1, 0),
+    "version": (9, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Add > Armature",
     "description": "Adds a deformation rig for vehicles, generates the animation rig and bakes wheels, steering, "
@@ -298,7 +298,11 @@ class RIGACAR_PT_partsView(bpy.types.Panel, RIGACAR_PT_mixin):
             sliders('Lights', 'LIGHT', [('Lights.head', 'Headlights'), ('Lights.tail', 'Rear Lights'),
                                         ('Lights.brake', 'Brake Lights'),
                                         ('Lights.reverse', 'Reversing'),
+                                        ('Lights.left', 'Left Blinkers'), ('Lights.right', 'Right Blinkers'),
+                                        ('Lights.blink_rate', 'Flashes per Second'),
                                         ('Lights.power', 'Brightness')])
+        if 'Lights.left' in names:
+            layout.operator(equipment.ANIM_OT_carBlinkers.bl_idname, text='Add Blinkers…', icon='KEY_HLT')
         sliders('Dashboard', 'DRIVER', [('Car.speed', 'Speed'), ('Car.revs', 'Revs'), ('Car.throttle', 'Accelerator'),
                                         ('Car.brake', 'Brake'), ('Steering.ratio', 'Steering Ratio'),
                                         ('Gauge.speed_max', 'Dial Ends At'), ('Gauge.speed_zero', 'Speed Zero'),

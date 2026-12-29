@@ -49,13 +49,16 @@ class NameTest(unittest.TestCase):
             'HeadLight_L': 'HEADLIGHT', 'front-lights': 'HEADLIGHT', 'Tail Lamp R': 'BRAKE_LIGHT',
             'brakelight': 'BRAKE_LIGHT', 'rear_light': 'BRAKE_LIGHT', 'reverse_light': 'REVERSE_LIGHT',
             'Door_FL': 'DOOR', 'door handle.L': 'DOOR', 'Trunk': 'BOOT', 'Boot_Lid_lift': 'BOOT', 'Tailgate': 'BOOT',
+            'Indicator_L': 'BLINKER', 'blinker.R': 'BLINKER', 'TurnSignal_FL': 'BLINKER', 'turn light': 'BLINKER',
+            'Turn Signal Light Rear': 'BLINKER', 'Taillight_indicator_R': 'BLINKER', 'Mirror_blinker_L': 'BLINKER',
             'Hood': 'BONNET', 'Bonnet.001': 'BONNET', 'hood_lid': 'BONNET',
         }.items():
             self.assertEqual(detection.name_role(name), role, name)
 
     def test_lookalikes_are_left_alone(self):
         for name in ('Boot_floor', 'Boot_light_L', 'Boot_sill_rib.003', 'Trunk_carpet', 'Door_sill', 'fuel door',
-                     'Cluster_hood', 'pedal', 'fog light front', 'Turn Signal Light Rear', 'Object_14',
+                     'Cluster_hood', 'pedal', 'fog light front', 'Gear_indicator', 'indicator stalk',
+                     'Blinker_housing_L', 'Turntable', 'Object_14',
                      'Wheel_FL', 'hood_scoop', 'Brake_disc'):
             self.assertIsNone(detection.name_role(name), name)
 

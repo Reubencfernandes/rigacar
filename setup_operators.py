@@ -51,6 +51,7 @@ OTHER_ROLES = (
     ('HEADLIGHT', 'Headlight', 'Glows and lights the road'),
     ('BRAKE_LIGHT', 'Brake Light', 'Glows when braking'),
     ('REVERSE_LIGHT', 'Reversing Light', 'Glows when reversing'),
+    ('BLINKER', 'Blinker', 'Flashes on its side of the car'),
     ('STEERING_WHEEL', 'Steering Wheel', 'Turns with the front wheels'),
     ('PEDAL_THROTTLE', 'Accelerator Pedal', 'Moves with the acceleration'),
     ('PEDAL_BRAKE', 'Brake Pedal', 'Moves with the braking'),

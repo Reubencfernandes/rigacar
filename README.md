@@ -20,15 +20,15 @@ Each animation was rigged, driven, baked and rendered in the Blender version wri
 | Blender 5.2 LTS | Blender 4.5 LTS | Blender 4.2 LTS |
 |:---:|:---:|:---:|
 | ![The GT-R drifting, made in Blender 5.2](docs/images/blender-5.2.gif) | ![The same drift, made in Blender 4.5](docs/images/blender-4.5.gif) | ![The same drift, made in Blender 4.2](docs/images/blender-4.2.gif) |
-| ✅ Works: 334 of 334 checks | ✅ Works: 334 of 334 checks | ✅ Works: 334 of 334 checks |
+| ✅ Works: 352 of 352 checks | ✅ Works: 352 of 352 checks | ✅ Works: 352 of 352 checks |
 
 | Blender | Status |
 |---|---|
 | **5.2 LTS** (5.2.2) | ✅ Tested, every feature |
 | **4.5 LTS** (4.5.5) | ✅ Tested, every feature |
 | **4.2 LTS** (4.2.23) | ✅ Tested, every feature |
-| 4.3, 4.4, 5.0, 5.1 | Should work, as the versions before and after them do. Not tested |
-| 4.0, 4.1 | Should work, installed as a legacy add-on. Not tested |
+| 4.3, 4.4, 5.0, 5.1 | ✅ Tested: all 352 checks pass (4.3.2, 4.4.3, 5.0.1, 5.1.2) |
+| 4.0, 4.1 | ✅ Tested: all 352 checks pass (4.0.2, 4.1.1). Installed as a legacy add-on |
 | 3.x and older | ❌ Doesn't work. Please upgrade: [download the latest Blender](https://www.blender.org/download/), it's free |
 
 ---
@@ -36,7 +36,8 @@ Each animation was rigged, driven, baked and rendered in the Blender version wri
 ## Contents
 
 - [Which Blender versions work](#which-blender-versions-work)
-- [What's new in 9.1](#whats-new-in-91)
+- [Try it with this car](#try-it-with-this-car)
+- [What's new](#whats-new)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Example: drifting a GT-R](#example-drifting-a-gt-r)
@@ -57,7 +58,32 @@ Each animation was rigged, driven, baked and rendered in the Blender version wri
 
 ---
 
-## What's new in 9.1
+## Try it with this car
+
+| | |
+|:---:|:---:|
+| ![A cream hatchback with its right blinkers on](docs/images/hatchback.png) | ![Its rear lights at night: left blinkers, then braking](docs/images/hatchback-lights.gif) |
+
+**[Download the hatchback](https://github.com/Reubencfernandes/rigacar/releases/download/v9.2.0/rigacar-hatchback.blend)** (35 MB), a free
+car with a full interior, ready to be rigged:
+
+1. [Install Rigacar](#install) 9.2 and open the file.
+2. Press **A** in the 3D viewport to select the whole car.
+3. Press **N**, open the **Rigacar** tab and press **Rig Car Automatically**.
+
+It finds the wheels, 4 doors, the boot, the bonnet, the steering wheel, the pedals, the headlights, the brake lights and the
+blinkers. Then [drive it along a curve](#driving-the-car), bake the physics and [add blinkers](#blinkers) before the bends. The car has
+1.6 million triangles, so an older computer may be slow with it.
+
+The car is by Reuben Fernandes, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): use it for anything, as long as you
+give credit.
+
+---
+
+## What's new
+
+**9.2** adds [blinkers](#blinkers) that flash when you say, lamps [with an effect of their own](#lamps-with-an-effect-of-their-own), and
+[a car to try it all with](#try-it-with-this-car). **9.1** brought:
 
 | | |
 |:---:|:---:|
@@ -82,7 +108,7 @@ The [changelog](#changelog) lists every change, and what came with 9.0.
 
 ## Install
 
-1. Download **`rigacar-v9.1.0.zip`** from the [releases](https://github.com/Reubencfernandes/rigacar/releases).
+1. Download **`rigacar-v9.2.0.zip`** from the [releases](https://github.com/Reubencfernandes/rigacar/releases).
    Don't use GitHub's *Code > Download ZIP*: that folder is named `rigacar-master` and Blender won't import it.
 2. In Blender, open **Edit > Preferences > Get Extensions**, click the **⌄** menu at the top right and choose
    **Install from Disk…**. Pick the zip. (On Blender 4.0 and 4.1: **Edit > Preferences > Add-ons > Install…**.)
@@ -407,6 +433,8 @@ the car has gets a slider in the Rigacar tab, which you can keyframe:
 | **Doors**, **Boot**, **Bonnet** | 0 is closed and 1 open. Mirrors, glass and handles move with their door. Doors can be hinged, rear-hinged, scissor, gullwing or sliding |
 | **Headlights** | Lights the lamps and a beam on the road |
 | **Rear Lights**, **Brake Lights**, **Reversing** | The physics bake switches the last two by itself |
+| **Left Blinkers**, **Right Blinkers** | Flash that side. See [Blinkers](#blinkers) |
+| **Flashes per Second** | How fast the blinkers flash |
 | **Brightness** | Of every lamp together |
 | **Speed**, **Revs**, **Accelerator**, **Brake** | Baked from the driving. They move the needles and the pedals |
 | **Steering Ratio** | Turns of the steering wheel for each turn of the front wheels |
@@ -417,6 +445,30 @@ the car has gets a slider in the Rigacar tab, which you can keyframe:
   placed by the shape of the car.
 - When a car has two needles that don't say what they show, the longer one becomes the speedometer. Mark them if it is the other way.
 - Lamps glow through a copy of their own material, so nothing else that uses that material lights up.
+
+### Blinkers
+
+Blinkers are recognised by names such as *blinker*, *indicator* or *turn signal*, or marked as **Blinker** with **Mark Part As**. The
+side comes from where they sit on the car. They stay off until you say when:
+
+1. Select the rig and go to the frame where the driver starts signalling.
+2. Press **Add Blinkers…** in the Rigacar tab, and choose **Left**, **Right** or **Hazard Lights**, and the first and last frame.
+3. Repeat for each bend. **Off** takes the blinkers out of the frames you give.
+
+Signalling one side switches the other off, and every signal starts with a whole flash. The physics bake leaves your signals alone. A
+single mesh with the lamps of both sides can only flash as a whole: cut one side out in Edit mode with **Mark Part As**.
+
+### Lamps with an effect of their own
+
+For blinkers that sweep or brake lights that pulse, build the effect in the lamp's material and give it **Value** nodes with these
+*names* (Node tab of the sidebar, not the label). Rigacar connects them to the rig and adds no glow of its own:
+
+| Value node | What it receives |
+|---|---|
+| `Lights.left`, `Lights.right` | 1 while that side is signalling |
+| `Lights.flash` | How far the current flash has come, from 0 to 1 |
+| `Lights.brake`, `Lights.tail`, `Lights.head`, `Lights.reverse`, `Lights.power` | The slider of that name |
+| `Lights.seconds` | Time in seconds, for effects that keep moving |
 
 ---
 
@@ -437,6 +489,7 @@ Bakes write custom properties on the rig object, driving bones through drivers. 
 | `Car.revs` | 0 to 1 | dashboard | Turns the rev counter needle |
 | `Car.throttle`, `Car.brake` | 0 to 1 | dashboard | Press the pedals |
 | `Lights.brake`, `Lights.reverse` | 0 or 1 | dashboard | Switch the lamps |
+| `Lights.left`, `Lights.right`, `Lights.blink_start` | 0 or 1, frame | Add Blinkers | Switch the blinkers, and the frame their flashing is counted from |
 | `Drift` bone, Z rotation | radians | drift | The Drift control itself, keyed as *Jitter* keyframes |
 
 Rigs from Rigacar 8 and older gain the `Body.*` and `Wheel.bump.*` channels the first time they bake physics: there's no need to
@@ -460,6 +513,8 @@ bpy.ops.object.car_rig_follow_path(curve='Road', frame_start=1, easing='SPEED', 
 end = bpy.context.scene.frame_end  # set by Follow Path: the frame the car arrives
 bpy.ops.anim.car_physics_bake(frame_start=1, frame_end=end, surface='MUD', drive='AWD', tyre_marks=True, smoke=True)
 
+bpy.ops.anim.car_blinkers(side='LEFT', frame_start=20, frame_end=90)
+
 rig['Lights.head'] = 1.0
 rig['Door.Ft.L'] = 0.5
 ```
@@ -469,6 +524,7 @@ rig['Door.Ft.L'] = 0.5
 | `object.car_auto_setup` | Find the parts of the selected car and rig it |
 | `object.car_mark_part` | Say what the selected objects or faces are |
 | `object.car_set_up_parts` | Set up the doors, lights and dashboard of a rigged car |
+| `anim.car_blinkers` | Flash the blinkers of one side, or both, from one frame to another |
 | `object.car_update_effects` | Make the tyre marks and smoke again from the last bake |
 | `object.armature_car_deformation_rig` | Add the deformation rig from the selected parts |
 | `pose.car_animation_rig_generate` | Generate the animation rig |
@@ -583,6 +639,14 @@ Releases are built by GitHub Actions when a `v*` tag is pushed.
 
 ## Changelog
 
+### 9.2.0
+
+**New**
+- *Blinkers*, found by name or marked with *Mark Part*. *Add Blinkers* flashes the left, the right or both sides from one frame to
+  another.
+- Lamps can bring an effect of their own, such as a sweeping blinker, through named Value nodes in their material.
+- [A free hatchback](#try-it-with-this-car) to try Rigacar with.
+
 ### 9.1.0
 
 **New**
@@ -661,6 +725,8 @@ Blender 2.8 to 3.x. See the [original documentation](http://digicreatures.net/ar
 - **Reuben Fernandes** brought it to Blender 5.2 and added car physics, terrain set-up, Follow Path and this documentation.
 - The GT-R scene uses a sky and asphalt textures from [Poly Haven](https://polyhaven.com), licensed CC0. The car is a fan-made model;
   Nissan and GT-R are trademarks of Nissan, which has no connection with this project.
+- The [hatchback](#try-it-with-this-car) is by Reuben Fernandes, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Its
+  leather, carpet and fabric textures are from [Poly Haven](https://polyhaven.com), licensed CC0.
 - The test car is [Kenney](https://www.kenney.nl)'s sports sedan from the [Car Kit](https://kenney.nl/assets/car-kit), licensed CC0.
 
 Rigacar is free software under the [GNU General Public License v3 or later](LICENSE).

@@ -388,6 +388,114 @@ def test_lamp_details():
     check(held.get('Part.Speed') == ['Needle'] and held.get('Part.Revs') == ['Needle.001'], 'lamps: two needles shared out')
 
 
+def flashes(rig, objects, frames):
+    """Which of the lamps glow at each frame, as a string of on (1) and off (0) for each."""
+    seen = [''] * len(objects)
+    for frame in frames:
+        bpy.context.scene.frame_set(frame)
+        seen = [s + str(int(glow(o) > 0)) for s, o in zip(seen, objects)]
+    return seen
+
+
+def test_blinkers():
+    """Blinkers flash on their own side, in the frames asked for, and start with a whole flash."""
+    parts = detailed_car()
+    amber = material('Amber', (.6, .2, .01))
+    for side, x in (('L', .75), ('R', -.75)):
+        parts += [cube('Indicator_front_%s' % side, (x, -2.21, .6), (.2, .04, .05)),
+                  cube('Turn signal %s' % side, (x, 2.06, .6), (.2, .04, .05))]
+    parts.append(cube('Lamp strip', (0, 2.07, .5), (1.6, .03, .03)))
+    for obj in parts[-5:]:
+        obj.data.materials.append(amber)
+    bpy.context.view_layer.update()
+    bpy.ops.object.select_all(action='DESELECT')
+    parts[-1].select_set(True)
+    bpy.ops.object.car_mark_part('EXEC_DEFAULT', role='BLINKER')
+    rig, _ = auto_setup(parts)
+    scene = bpy.context.scene
+    scene.render.fps = 24
+    lamps = [bpy.data.objects[n] for n in ('Indicator_front_L', 'Turn signal L', 'Indicator_front_R', 'Turn signal R')]
+    both = bpy.data.objects['Lamp strip']
+    curves = [f for o in lamps + [both] for f in o.material_slots[0].material.node_tree.animation_data.drivers]
+    check(len(curves) == 5 and all(f.driver.is_valid and f.driver.is_simple_expression for f in curves),
+          'blinkers: driven without running scripts')
+    check(set(flashes(rig, lamps + [both], range(1, 40))) == {'0' * 39}, 'blinkers: off until asked for')
+
+    # 1.5 flashes a second at 24 frames a second: 8 frames on, 8 off.
+    bpy.context.view_layer.objects.active = rig
+    result = bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='LEFT', frame_start=21, frame_end=68)
+    flash = '1' * 8 + '0' * 8
+    left, left_rear, right, right_rear = flashes(rig, lamps, range(11, 80))
+    check(result == {'FINISHED'} and left == left_rear == '0' * 10 + flash * 3 + '0' * 11,
+          'blinkers: the left side flashes in its frames: %s' % left)
+    check('1' not in right + right_rear, 'blinkers: the right side stays off')
+    bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='RIGHT', frame_start=101, frame_end=132)
+    bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='BOTH', frame_start=150, frame_end=165)
+    left, _, right, _, strip = flashes(rig, lamps + [both], range(1, 181))
+    check(left == '0' * 20 + flash * 3 + '0' * 81 + flash + '0' * 15, 'blinkers: earlier signals are kept: %s' % left)
+    check(right == '0' * 100 + flash * 2 + '0' * 17 + flash + '0' * 15, 'blinkers: then the right side: %s' % right)
+    check(strip == ''.join(max(a, b) for a, b in zip(left, right)), 'blinkers: one lamp for both sides flashes with either')
+
+    # Changing one's mind: right instead of left for the last part, then nothing at all in the middle.
+    bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='RIGHT', frame_start=53, frame_end=68)
+    bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='OFF', frame_start=37, frame_end=52)
+    left, _, right, _ = flashes(rig, lamps, range(1, 100))
+    check(left == '0' * 20 + flash + '0' * 63 and right == '0' * 52 + flash + '0' * 31,
+          'blinkers: later signals replace earlier ones: %s %s' % (left, right))
+    try:
+        backwards = bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='LEFT', frame_start=50, frame_end=40)
+    except RuntimeError as error:
+        backwards = str(error)
+    check('stop before they start' in str(backwards), 'blinkers: a range back to front is explained')
+
+    # The bake and its clearing leave the signals alone.
+    drive(rig, BEND, speed=50, cornering=.5)
+    bake(rig)
+    baked = flashes(rig, lamps[:1], range(1, 100))[0]
+    bpy.ops.anim.car_clear_steering_wheels_rotation('EXEC_DEFAULT')
+    check(baked == left == flashes(rig, lamps[:1], range(1, 100))[0], 'blinkers: kept by the bake and when it is cleared')
+
+    # Set up again: nothing doubles.
+    bpy.ops.object.car_set_up_parts('EXEC_DEFAULT')
+    glows = [n for n in lamps[0].material_slots[0].material.node_tree.nodes if n.name.startswith('Rigacar Glow')]
+    check(len(glows) == 1 and flashes(rig, lamps[:1], range(1, 100))[0] == left, 'blinkers: the same after setting up again')
+
+
+def test_no_blinkers():
+    """A car without blinkers gets no sliders for them."""
+    rig, _ = auto_setup(detailed_car())
+    check(not [k for k in rig.keys() if 'blink' in k or k in ('Lights.left', 'Lights.right')], 'no blinkers: no sliders')
+    check(not bpy.ops.anim.car_blinkers.poll(), 'no blinkers: nothing to add')
+
+
+def test_own_lamps():
+    """Lamps with an effect of their own follow the rig through their named Value nodes."""
+    parts = detailed_car()
+    names = ('Lights.left', 'Lights.flash', 'Lights.brake', 'Lights.seconds')
+    own = material('Sweeping lamp', (.6, .2, .01))
+    for name in names:
+        own.node_tree.nodes.new('ShaderNodeValue').name = name
+    lamp = bpy.data.objects['Tail light L']
+    lamp.data.materials.clear()
+    lamp.data.materials.append(own)
+    rig, _ = auto_setup(parts)
+    scene = bpy.context.scene
+    scene.render.fps = 24
+    mine = lamp.material_slots[0].material
+    check(mine != own and glow(lamp) is None, 'own lamps: a copy follows the rig, without a second glow')
+
+    def values(frame):
+        scene.frame_set(frame)
+        nodes = mine.evaluated_get(bpy.context.evaluated_depsgraph_get()).node_tree.nodes
+        return [round(nodes[n].outputs[0].default_value, 3) for n in names]
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.anim.car_blinkers('EXEC_DEFAULT', side='LEFT', frame_start=25, frame_end=56)
+    set_slider(rig, 'Lights.brake', 1.0)
+    check(values(24)[0] == 0 and values(25)[:2] == [1, 0] and values(33) == [1, .5, 1, 1.375] and values(41)[1] == 0,
+          'own lamps: side, progress of the flash, brake and time: %s' % values(33))
+    check(own.node_tree.animation_data is None, 'own lamps: the original material is left alone')
+
+
 def test_steering_sign():
     parts = detailed_car()
     rig, _ = auto_setup(parts)
@@ -624,6 +732,7 @@ def test_hidden_by_a_driver():
           (tuple(round(c, 2) for c in hinge - lid_middle),))
     lining.driver_remove('hide_viewport')
     lining.hide_viewport = False
+    lining.update_tag()  # Blender 4.0 and 4.1 leave it where it was hidden until something changes
     check((middle(lining) - lid_middle - V((0, 0, -.03))).length < .01, 'driver-hidden: the lining sits in the lid')
     set_slider(rig, 'Boot', 1.0)
     check(middle(lid).z > lid_middle.z + .1, 'driver-hidden: the boot opens')
@@ -631,14 +740,14 @@ def test_hidden_by_a_driver():
 
 def test_two_cars():
     first, _ = auto_setup(detailed_car())
-    names = set(o.name for o in first.children)
+    kept = set(first.children)  # not their names: Blender 4.0 may rename one when the second car takes its name
     second_parts = detailed_car()
     for obj in second_parts:
         obj.location.x += 5
     bpy.context.view_layer.update()
     second, result = auto_setup(second_parts)
     check(result == {'FINISHED'} and second is not first, 'two cars: both rigged')
-    check(set(o.name for o in first.children) == names, 'two cars: the first keeps its parts')
+    check(set(first.children) == kept, 'two cars: the first keeps its parts')
     check(abs(heads(second)['Wheel.Ft.L'].x - 5.78) < .01, 'two cars: the second stays where it stood')
 
 

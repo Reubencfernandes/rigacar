@@ -25,12 +25,14 @@ a bone of its own, driven by a custom property of the rig. A car without a part 
 """
 
 import math
+import re
 
 import bpy
 import mathutils
 import numpy
 from rna_prop_ui import rna_idprop_ui_create
 
+from . import bake_operators
 from . import car_rig
 from . import detection
 
@@ -48,7 +50,17 @@ LAMPS = {
     # Brighter than this, Blender's film look turns red lamps pink.
     'BRAKE_LIGHT': ('Lights.brake', (1.0, .004, .001), 1.0),
     'REVERSE_LIGHT': ('Lights.reverse', (1.0, .97, .92), 10.0),
+    # The slider depends on the side of the car: see blinker_side.
+    'BLINKER': ('Lights.left', (1.0, .16, .0), 2.5),
 }
+# How far a flash has come, from 0 to 1. Counted from the frame the blinkers are switched on, so each time starts with a whole one.
+FLASH = '(frame - start) / fps * rate - floor((frame - start) / fps * rate)'
+FLASH_CHANNELS = {'start': 'Lights.blink_start', 'rate': 'Lights.blink_rate'}
+# A car can bring lamps with an effect of their own: Value nodes with these names, in any material, follow the rig.
+LAMP_NODES = {name: ('v', {'v': name}) for name in ('Lights.head', 'Lights.tail', 'Lights.brake', 'Lights.reverse', 'Lights.left',
+                                                    'Lights.right', 'Lights.power')}
+LAMP_NODES['Lights.flash'] = (FLASH, FLASH_CHANNELS)
+LAMP_NODES['Lights.seconds'] = ('frame / fps', {})
 
 DOOR_STYLES = (
     ('HINGED', 'Hinged', 'Hinged at the front, like most doors'),
@@ -81,6 +93,18 @@ def add_expression_driver(target, path, index, rig, expression, **properties):
         variable.targets[0].id_type = 'OBJECT'
         variable.targets[0].id = rig
         variable.targets[0].data_path = '["%s"]' % property_name
+    if re.search(r'\bfps\b', expression):
+        variable = driver.variables.new()
+        variable.name = 'fps'
+        try:
+            # Of whatever scene the car is in.
+            variable.type = 'CONTEXT_PROP'
+            variable.targets[0].context_property = 'ACTIVE_SCENE'
+        except TypeError:  # before Blender 4.1
+            variable.type = 'SINGLE_PROP'
+            variable.targets[0].id_type = 'SCENE'
+            variable.targets[0].id = bpy.context.scene
+        variable.targets[0].data_path = 'render.fps'
     driver.expression = expression
     return fcurve
 
@@ -561,12 +585,13 @@ def set_up_cockpit(context, rig):
 
 # --- lights ----------------------------------------------------------------------------------------
 
-def glowing_material(material, role, rig, cache):
+def glowing_material(material, role, rig, cache, side=None):
     """A copy of a material with a glow driven by the rig, whatever nodes it is made of."""
-    key = (material.name if material else None, role)
+    key = (material.name if material else None, role, side)
     if key in cache:
         return cache[key]
-    glow_name = {'HEADLIGHT': 'Headlight', 'BRAKE_LIGHT': 'BrakeLight', 'REVERSE_LIGHT': 'ReverseLight'}[role]
+    glow_name = {'HEADLIGHT': 'Headlight', 'BRAKE_LIGHT': 'BrakeLight', 'REVERSE_LIGHT': 'ReverseLight',
+                 'BLINKER': 'Blinker%s' % ('.' + side if side else '')}[role]
     if material is None:
         copy = bpy.data.materials.new('%s.%s' % (rig.name, glow_name))
     else:
@@ -598,11 +623,64 @@ def glowing_material(material, role, rig, cache):
         add_expression_driver(emission.inputs['Strength'], 'default_value', None, rig,
                               '%.3f * power * max(brake, tail * 0.2)' % strength,
                               brake='Lights.brake', tail='Lights.tail', power='Lights.power')
+    elif role == 'BLINKER':
+        on = {'L': 'left', 'R': 'right'}.get(side, 'max(left, right)')
+        sides = {name: 'Lights.%s' % name for name in ('left', 'right') if name in on}
+        add_expression_driver(emission.inputs['Strength'], 'default_value', None, rig,
+                              '%.3f * power * %s * (%s < 0.5)' % (strength, on, FLASH), power='Lights.power', **sides,
+                              **FLASH_CHANNELS)
     else:
         add_expression_driver(emission.inputs['Strength'], 'default_value', None, rig,
                               '%.3f * power * v' % strength, v=property_name, power='Lights.power')
     cache[key] = copy
     return copy
+
+
+def lamp_nodes(material):
+    """The nodes of a car's own lamp effect that follow the rig."""
+    if material is None or material.node_tree is None:
+        return []
+    return [n for n in material.node_tree.nodes if n.type == 'VALUE' and n.name in LAMP_NODES]
+
+
+def connect_own_lamps(objects, rig):
+    """Connects the lamps that came with an effect of their own to the rig. Returns the channels they follow."""
+    cache, used = {}, set()
+    for obj in objects:
+        for slot in obj.material_slots:
+            material = slot.material
+            nodes = lamp_nodes(material)
+            if not nodes:
+                continue
+            used.update(n.name for n in nodes)
+            if material.get('rigacar_glow'):
+                continue
+            if material.name not in cache:
+                copy = material.copy()
+                copy.name = '%s.%s' % (material.name, rig.name)
+                copy['rigacar_glow'] = 'OWN'
+                for node in lamp_nodes(copy):
+                    expression, channels = LAMP_NODES[node.name]
+                    add_expression_driver(node.outputs[0], 'default_value', None, rig, expression, **channels)
+                cache[material.name] = copy
+            slot.link = 'OBJECT'
+            slot.material = cache[material.name]
+    return used
+
+
+def define_blinkers(rig):
+    define_slider(rig, 'Lights.left', 'Blinkers on the left: 0 off, 1 flashing. Add Blinkers keys them for you')
+    define_slider(rig, 'Lights.right', 'Blinkers on the right: 0 off, 1 flashing. Add Blinkers keys them for you')
+    define_slider(rig, 'Lights.blink_rate', 'Flashes per second. Real cars flash one to two times', 1.5, .2, 10.0)
+    define_slider(rig, 'Lights.blink_start', 'Frame the flashing is counted from', 0.0, -1048574.0, 1048574.0)
+
+
+def blinker_side(points, middle, width):
+    """L or R, or None for one mesh with the lamps of both sides, which can only flash together."""
+    low, high = points[:, 0].min(), points[:, 0].max()
+    if low < middle - .15 * width and high > middle + .15 * width:
+        return None
+    return 'L' if (low + high) / 2 > middle else 'R'
 
 
 # What gives light inside a lamp, and what only holds it.
@@ -705,11 +783,17 @@ def set_up_lights(context, rig, beams=True, beam_power=300.0):
                               ('Lights.reverse', 'Reversing lights. Baked with the car physics, or set by hand')):
         define_slider(rig, name, description)
     define_slider(rig, 'Lights.power', 'Brightness of every lamp', 1.0, 0.0, 10.0)
+    if any(n.name in ('Lights.left', 'Lights.right', 'Lights.flash')
+           for o in objects for s in o.material_slots for n in lamp_nodes(s.material)):
+        define_blinkers(rig)
+    own = connect_own_lamps(objects, rig)
 
     # Lamps by object first, then by the name of a material on a larger mesh.
     lamps = []
     for obj in objects:
         role = role_of(obj)
+        if any(lamp_nodes(s.material) for s in obj.material_slots):
+            continue
         if role in LAMPS:
             lamps.append((role, obj, None))
             continue
@@ -728,14 +812,23 @@ def set_up_lights(context, rig, beams=True, beam_power=300.0):
                 places.append((points.min(axis=0) + points.max(axis=0)) / 2)
         if not obj.material_slots and obj.data is not None:
             obj.data.materials.append(None)
+    if any(role == 'BLINKER' for role, _, _ in lamps):
+        define_blinkers(rig)
+        everything = points_of(objects, context)
+        car_width = everything[:, 0].max() - everything[:, 0].min()
+        wheels = [(rig.matrix_world @ b.head_local).x for b in rig.data.bones if b.name.startswith('DEF-Wheel.')]
+        car_middle = sum(wheels) / len(wheels) if wheels else (everything[:, 0].max() + everything[:, 0].min()) / 2
     for role, obj, slots in shining(context, objects, lamps):
-        done = 0
+        done, side = 0, None
+        if role == 'BLINKER':
+            points = points_of([obj], context)
+            side = blinker_side(points, car_middle, car_width) if len(points) else None
         for index in slots:
             slot = obj.material_slots[index]
             if slot.material is not None and slot.material.get('rigacar_glow'):
                 done += slot.material['rigacar_glow'] == role
                 continue
-            material = glowing_material(slot.material, role, rig, cache)
+            material = glowing_material(slot.material, role, rig, cache, side)
             # On the object, not its mesh: copies of the car sharing the mesh keep their own lamps.
             slot.link = 'OBJECT'
             slot.material = material
@@ -749,8 +842,8 @@ def set_up_lights(context, rig, beams=True, beam_power=300.0):
         if guessed:
             notes.append('headlight beams placed by the shape of the car, as no headlights were found')
     for role, label in (('HEADLIGHT', 'headlights'), ('BRAKE_LIGHT', 'brake lights'),
-                        ('REVERSE_LIGHT', 'reversing lights')):
-        if counts.get(role):
+                        ('REVERSE_LIGHT', 'reversing lights'), ('BLINKER', 'blinkers')):
+        if counts.get(role) or LAMPS[role][0] in own:
             notes.append(label)
     return notes
 
@@ -863,6 +956,72 @@ class OBJECT_OT_carSetUpParts(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class ANIM_OT_carBlinkers(bpy.types.Operator):
+    bl_idname = 'anim.car_blinkers'
+    bl_label = 'Add blinkers'
+    bl_description = 'Makes the blinkers of one side flash from one frame to another. Use it once for each bend'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    side: bpy.props.EnumProperty(
+        name='Side', default='LEFT',
+        items=[('LEFT', 'Left', 'Before turning left. The right side is switched off meanwhile'),
+               ('RIGHT', 'Right', 'Before turning right. The left side is switched off meanwhile'),
+               ('BOTH', 'Hazard Lights', 'Both sides together, as a warning'),
+               ('OFF', 'Off', 'Takes the blinkers out of these frames')])
+    frame_start: bpy.props.IntProperty(name='From Frame', default=1, description='The first flash starts here')
+    frame_end: bpy.props.IntProperty(name='To Frame', default=72, description='The last frame with blinkers')
+
+    @classmethod
+    def poll(cls, context):
+        obj = getattr(context, 'object', None)
+        return bool(obj is not None and obj.type == 'ARMATURE' and obj.data.get('Car Rig') and 'Lights.left' in obj.keys())
+
+    def invoke(self, context, event):
+        # Three seconds from the current frame, to begin with.
+        scene = context.scene
+        self.frame_start = scene.frame_current
+        self.frame_end = scene.frame_current + max(1, round(3 * scene.render.fps / scene.render.fps_base)) - 1
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(self, 'side')
+        col = layout.column(align=True)
+        col.prop(self, 'frame_start')
+        col.prop(self, 'frame_end')
+
+    def execute(self, context):
+        if self.frame_end < self.frame_start:
+            self.report({'ERROR'}, 'The blinkers would stop before they start. Choose a later To Frame')
+            return {'CANCELLED'}
+        rig = context.object
+        if rig.animation_data is None:
+            rig.animation_data_create()
+        if rig.animation_data.action is None:
+            rig.animation_data.action = bpy.data.actions.new('%sAction' % rig.name)
+        self._hold(rig, 'Lights.left', float(self.side in {'LEFT', 'BOTH'}))
+        self._hold(rig, 'Lights.right', float(self.side in {'RIGHT', 'BOTH'}))
+        if self.side != 'OFF':
+            self._hold(rig, 'Lights.blink_start', float(self.frame_start))
+        context.scene.frame_set(context.scene.frame_current)
+        return {'FINISHED'}
+
+    def _hold(self, rig, name, value):
+        """Holds a channel at a value for these frames, and leaves it as it was before and after them."""
+        path = '["%s"]' % name
+        fcurve = bake_operators.find_rig_fcurve(rig, path)
+        keyed = fcurve is not None and len(fcurve.keyframe_points)
+        before, after = (fcurve.evaluate(f) if keyed else float(rig[name]) if name == 'Lights.blink_start' else 0.0
+                         for f in (self.frame_start - 1, self.frame_end + 1))
+        fcurve = fcurve or bake_operators.ensure_fcurve(rig, path, 0, 'Blinkers')
+        bake_operators.remove_keyframes(fcurve, self.frame_start - 1, self.frame_end + 1)
+        for frame, held in ((self.frame_start - 1, before), (self.frame_start, value), (self.frame_end + 1, after)):
+            fcurve.keyframe_points.insert(frame, held, options={'FAST'}).interpolation = 'CONSTANT'
+        fcurve.update()
+
+
 def ancestors(obj):
     result = []
     while obj.parent is not None:
@@ -873,7 +1032,9 @@ def ancestors(obj):
 
 def register():
     bpy.utils.register_class(OBJECT_OT_carSetUpParts)
+    bpy.utils.register_class(ANIM_OT_carBlinkers)
 
 
 def unregister():
+    bpy.utils.unregister_class(ANIM_OT_carBlinkers)
     bpy.utils.unregister_class(OBJECT_OT_carSetUpParts)
